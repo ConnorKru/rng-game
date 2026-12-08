@@ -1,0 +1,538 @@
+# PROJECT_MAP
+
+3D RNG rolling game. TypeScript + Vite + Three.js. No walking, just rolling.
+
+## Structure
+
+| Path                | Responsibility                                                                                                          | Depends on                       |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `index.html`        | Page shell, mounts `#app`, loads `src/main.ts`, loads the two Google Fonts (Cinzel Decorative, Chakra Petch)            | -                                |
+| `src/types.ts`      | Shared types: `RarityTier`, `AuraMotif`, `NameStyle`, `AuraPalette`, `Aura`, `RollResult`, `ActiveView`, `GameState`   | -                                |
+| `src/auras.ts`      | The 15 auras (3 per tier; array order = Index order: common to legendary, most common first inside a tier): rarity data (`tier`, `weight`) plus each aura's own look (`motif`, `palette`, `nameStyle` for rare and above), tier labels and tier (rarity) colors (data only) | `types`                          |
+| `src/rng.ts`        | Pure weighted roll. No DOM, no Three.js                                                                                 | `types`                          |
+| `src/figure.ts`     | Blocky Roblox-style humanoid focal figure (jointed pivot rig, idle animation, pose hooks, accent trim, anchors) plus the `AuraLayer` / `FocalContext` / `AnchorName` / `Pose` contracts. Pure Three.js, no DOM, no game knowledge | `three` |
+| `src/effects.ts`    | Aura effects: one `AuraLayer` per `AuraMotif`, the shared halo layer, and `AuraFx`, which mounts the halo plus the current motif layer on a figure and swaps them with a grow/shrink transition. All 15 motifs are built, with escalating detail by tier (see Aura effects). Used by both the stage and the preview. Three.js only; reads the `AuraMotif` type but knows nothing about tiers, names, palettes or game state | `three`, `figure`, `types` (type only) |
+| `src/scene.ts`      | Three.js stage (backdrop, stars, grid, rings, pedestal), the focal rig (figure + `AuraFx` + hit proxy), orbit camera (home distance fitted to the widest effect), pointer input, resize, render loop, plus the on-demand aura preview renderer (camera backs off for wide effects). Everything accent-colored eases to the one `AuraLook.color` it is given (the aura's own primary color) | `three`, `figure`, `effects`, `types` (type only) |
+| `src/ui.ts`         | DOM overlay: Roll, Index and Inventory buttons, current aura, Recent panel, Inspect card, camera hint, Index / Inventory / Preview modals, plus aria-hidden decorative spans (`deco`). Writes every aura name through `renderName` / `nameWriter` (see Aura name styles) and every aura color through `themeBy` (see Aura identity and rarity). Rarity labels always show the tier | `types`, `auras` (labels / rarity colors) |
+| `src/main.ts`       | Composition root: owns `GameState`, wires rng + scene + ui, handles keyboard, mounts/unmounts the preview, turns a discovered `Aura` into the scene's `AuraLook` (`lookOf`: the aura's own primary color, brightened by `stageColorOf` if too dark for the stage, plus its motif; always behind the `findDiscovered` gate); removes its DOM roots on hot reload | all of the above                 |
+| `src/style.css`     | Global + overlay styles: palette and type tokens, the frame engine (chamfered silhouettes, glow halos), buttons, panels, rows, slots, inspect card, modals, preview pop-up, aura name styles, the aura-identity block (`.aura-themed`, last in the file), roll burst, responsive | - |
+
+## Aura identity and rarity
+
+Rarity and identity are two separate things, both owned by the `Aura`:
+
+| Concern  | Fields                                  | Used for                                                                                          | Read by                  |
+| -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------ |
+| Rarity   | `tier`, `weight` (+ `TIER_LABELS`, `TIER_COLORS`) | Roll odds, "1 in N", tier label, tier pill / rarity badge color                          | `rng`, `ui`              |
+| Identity | `motif`, `palette`, `nameStyle?`        | The 3D look (tint + effect), the aura's HUD accents (frames, glows, name)                         | `main` (-> scene), `ui`  |
+
+- `palette.primary` is the aura's signature color. `main.lookOf` sends it to the scene as `AuraLook.color` (after `stageColorOf`, see below),
+  and `ui.themeBy` writes it as `--aura`. `palette.secondary` is a companion accent: `ui` writes it as `--aura-2`; the scene does not take it yet.
+- The tier color (`TIER_COLORS`) is rarity metadata only. It never reaches the scene.
+- Stage lighting: the scene eases every accent (figure trim, point light, floor glow, rings, pedestal lip, effects) to the single color it is
+  given, so the whole stage follows the aura and never mixes it with a tier color. `main.stageColorOf` is the safety net: a primary under
+  `MIN_STAGE_LUMA` (0.4) is mixed toward white just far enough, so a dark palette can never dim the stage.
+- HUD (`ui.themeBy`, discovered auras only): sets `--tier` (rarity color), `--aura`, `--aura-2` and the class `aura-themed` on the Current panel,
+  Inspect card, Preview overlay, Recent rows and discovered Index / Inventory slots. CSS: `.aura-themed` points `--c` (the accent that
+  frames, glows and names read) at `--aura`; `.current-tier`, `.tier-pill` and `.slot-tier` inside it are put back on `--tier`, so rarity
+  metadata keeps showing the rarity. Locked slots and the idle Current panel get none of it.
+
+## Shared types (`src/types.ts`)
+
+- `RarityTier`: `'common' | 'uncommon' | 'rare' | 'epic' | 'legendary'`. Rarity only (label, badge color, odds ladder); it does not decide the look.
+- `AuraMotif`: 15 values, one per aura, listed by tier (common to legendary). Visual theme. It keys the aura's effect layer: `createMotifLayer`
+  in `effects.ts` switches on it. `main` passes it to the scene inside an `AuraLook`; `ui` never reads it.
+  - common: `'stone' | 'mist' | 'wind'`
+  - uncommon: `'leaf' | 'bloom' | 'firefly'`
+  - rare: `'water' | 'frost' | 'storm'`
+  - epic: `'sky' | 'crystal' | 'nebula'`
+  - legendary: `'eclipse' | 'phoenix' | 'genesis'`
+  - Every motif has a layer in `effects.ts` (none are pending).
+- `NameStyle`: 9 values, one per styled aura, grouped by tier. Typographic treatment of the aura's name in the HUD; the text counterpart of
+  `AuraMotif`, but read only by `ui` (as `data-name-style`) and `style.css`. The scene and `AuraLook` never see it.
+  - rare: `'tide' | 'frost' | 'storm'`
+  - epic: `'aurora' | 'amethyst' | 'nebula'`
+  - legendary: `'eclipse' | 'phoenix' | 'genesis'`
+  - Common and uncommon auras have none (plain name, drawn in the aura's own color).
+- `AuraPalette`: `{ primary: number, secondary: number }` (0xRRGGBB). The aura's own colors, independent of its tier. `primary` is the signature color
+  (3D tint, HUD accent); `secondary` is a companion accent (HUD only for now).
+- `Aura`: `{ id, name, tier, motif, palette, weight, nameStyle? }` (`nameStyle` omitted = plain name). `tier` and `weight` are rarity; `motif`,
+  `palette` and `nameStyle` are identity.
+- `RollResult`: `{ aura, chance, oneIn, rolledAt }`
+- `ActiveView`: `'none' | 'index' | 'inventory'` (which modal is open; only one at a time)
+- `GameState`: `{ latest, recent, collection, activeView, selectedId, previewId }` (unchanged: aura looks are derived from `Aura`, never stored in state)
+  - `latest: RollResult | null`
+  - `recent: readonly RollResult[]` (newest first, capped by `main`)
+  - `collection: ReadonlyMap<string, number>` (aura id -> times owned). This is the inventory.
+    An aura is **discovered** when its count is > 0; there is no separate discovered set.
+  - `activeView: ActiveView`
+  - `selectedId: string | null` (aura being inspected on the stage). `main` only sets it to a discovered aura id;
+    `ui` also ignores it if the aura is not discovered.
+  - `previewId: string | null` (aura shown in the preview pop-up). Layered above the Index, so it is only non-null while
+    `activeView === 'index'`. `main` only sets it to a discovered aura id; `ui` also ignores it if the aura is not discovered.
+
+`ui.ts` exports `UIState` (alias of `GameState`), `UIHandlers` and `UI`.
+
+`UIHandlers`: `{ onRoll, onToggleIndex, onToggleInventory, onSelectAura(id | null), onPreviewAura(id | null), onResetCamera }`
+
+`UI`: `{ update(state), previewHost }`
+
+- `previewHost` is an empty element inside the preview pop-up. `main` passes it to the scene; `ui` never draws into it.
+
+`scene.ts` exports `SceneOptions`, `AuraLook` and `SceneController`.
+
+- `createScene(container, { onFocalClick? })`
+- `AuraLook`: `{ color: number, motif: AuraMotif }`. How the figure is dressed for an aura: the tint (0xRRGGBB) and the motif that picks
+  its effect. Built by `main` (`lookOf(aura)`) from the aura's own `palette.primary` (via `stageColorOf`) and `motif`; the scene never sees tiers,
+  names, odds or the secondary color.
+- `SceneController`: `{ triggerRoll(look), setLook(look | null), setPose(pose | null, options?), resetCamera(), showPreview(host, look), hidePreview(), dispose() }`
+  - `triggerRoll(look)`: tints the stage, swaps in the look's motif effect, and plays the pop animation (figure flexes, trim flares,
+    halo swells, the effect speeds up and spreads).
+  - `setLook(look | null)`: same tint and effect swap with no pop. `null` returns to the idle tint and removes the motif effect (only the halo stays).
+  - `setPose(pose | null, options?)`: cutscene hook. Blends the **stage** figure toward a `Pose` (see Figure rig and poses); `null` blends back to
+    the pure idle. Idle, pop and hover keep running on every joint the pose does not name. The preview figure is never posed.
+  - `resetCamera()`: eases the orbit camera back to its default view.
+  - `showPreview(host, look)`: mounts a small separate renderer in `host` (the same blocky humanoid figure on a turntable with the look's
+    tint, the same halo and motif effect as the stage, short pop on open). Replaces any existing preview. The preview camera is refitted
+    on every host resize: it never sits closer than `PREVIEW_MIN_DIST`, and backs off to keep the figure's height plus head-top parts
+    (`PREVIEW_HALF_H`) and the motif's reach from the axis in view (`PREVIEW_REACH`, default 1.7, Genesis 2.4).
+  - `hidePreview()`: stops the loop, disposes the preview's resources in reverse creation order (effects before figure), then its WebGL
+    context, and removes its canvas. No-op if none. `dispose()` also calls it, and then also force-releases the stage's WebGL context
+    (so hot reloads do not accumulate contexts).
+
+`effects.ts` exports `createAuraFx`, `createMotifLayer` and the `AuraFx` type.
+
+- `createAuraFx(figure, glow, color, haloStrength = 1)`: mounts the halo on the figure's `chest` anchor and returns
+  `{ accent, setMotif(motif | null, color), update(ctx), dispose() }`.
+  - `setMotif`: the old motif layer shrinks away (0.3s) and is then disposed; the new one grows in (0.5s) from the figure's feet. Same motif = no-op.
+    New layers start in the `color` passed (the current eased accent), so a swap never flashes.
+  - `accent`: every accent color of every mounted layer. The list changes with the motif, so read it each frame.
+  - `dispose()`: removes and disposes all layers. It does not touch the figure or the `glow` texture (owned by the scene).
+- `createMotifLayer(motif, glow, color)`: the `AuraMotif` -> `AuraLayer` switch (exhaustive, so a new motif will not compile until it has a layer).
+  All 15 cases exist, grouped by tier in the switch.
+
+## UI views
+
+All HUD surfaces share one look: a "cosmic arcade relic" frame (gold + accent-colored trim, chamfered silhouette, corner brackets,
+double inner line, glow halo). Display type (aura names, titles, Roll) is Cinzel Decorative; labels, odds and stats are Chakra Petch.
+**Accent color:** a surface that belongs to a discovered aura takes that aura's own color (`--aura`, set by `themeBy`); the tier label and
+tier pill always show the rarity (tier) color, so you read "Legendary" in gold even when the aura itself is red. Surfaces with no aura
+(idle Current panel, locked slots, camera hint, modal chrome) keep the neutral/violet default.
+Aura names are written by one helper and may carry a custom style (gradient, glow, flair); see **Aura name styles** below. In every view,
+only names of discovered auras are ever written.
+
+- **Current panel** (bottom center, octagon frame): latest aura tier (flanked by trim lines, rarity color), name, odds chip, **Roll** (`R`),
+  **Index** (`I`) and **Inventory** (`B`) buttons. The Inventory button shows a badge with the total owned. Frame and glow take the
+  latest aura's own color. On each new roll `ui` re-applies the `flash` class, which plays the panel pop, a frame brightness flash, and a
+  burst ring plus rays (`.burst`, `.rays` decorative spans). The odds chip is hidden (`is-idle`) until the first roll. Roll is the
+  gold hex-lozenge CTA with a slow breathing glow; it is disabled (greyed, no animation) while any modal or the preview is open.
+  Under 700px the Roll button takes the full width and Index / Inventory share the row below it. A styled name is revealed once per roll
+  (fade and scale, keyed to the same `flash` class).
+- **Recent rolls** (left panel, TL+BR chamfer): last rolls, newest first. Rows are buttons that select the aura; each row takes its aura's own
+  color. Only the list scrolls (the panel frame does not).
+- **Inspect card** (top right, TR+BL chamfer; above the Current panel under 700px wide): shown when `selectedId` is a discovered aura.
+  Tier pill (rarity color), name, index number, odds, chance, owned count; frame and name in the aura's own color. Closed by the x button,
+  `Escape`, or selecting the same aura again. Odds and chance are display-only values derived from aura weights.
+- **Camera hint** (bottom right, hex lozenge): control hint text plus **Reset view** button.
+- **Index** (modal, `I` / Index button): every aura in `AURAS` order as numbered slots (15 today; the slot grid is `auto-fill`, so the
+  count is not hard-coded in CSS). Header subtitle shows "N of M discovered"
+  (text only; there is no progress bar anywhere in the UI).
+  - Discovered slot (a button, top-right corner cut, frame in the aura's own color): number, name, tier label (rarity color), odds.
+    Clicking it opens the **Preview** pop-up (`onPreviewAura`). The Index stays open underneath.
+  - Locked slot (not interactive, hatched neutral frame): number, `???`, "Undiscovered", plus a CSS lock glyph (`.slot-lock`, decoration
+    only). Aura name, tier, motif, color, class and odds are never put in the DOM for locked slots (`themeBy` is never called for them).
+  - Closed by the x button, backdrop click, Index button, `I`, or Escape (when no preview is open).
+    Focus moves to the close button on open and back to the Index button on close.
+- **Inventory** (modal, `B` / Inventory button): owned auras only, in `AURAS` order, with tier label and count. Header subtitle shows
+  total owned and unique/total. Slots select the aura (inspect card) and close the modal; picking the aura that is already inspected keeps it selected (the modal is a picker, it never toggles). Same close and focus rules as the Index.
+- **Preview** (modal pop-up, octagon frame, opened from a discovered Index slot): layered above the Index (z-index above modal level).
+  Shows the aura name, index number, tier pill (rarity color), a live rendered preview inside a stage lit in the aura's own color (rotating rays behind
+  the canvas, corner brackets over it), and odds / chance / owned count. The live preview shows the aura's own effect (see Aura effects).
+  - Closed by its x button, backdrop click, or `Escape`. Closing returns to the Index with focus on the slot that opened it.
+  - While open, the Index underneath is `inert` (no clicks, no Tab), rolling is blocked, and `I` / `B` do nothing.
+  - Closing the Index (or opening another view) always closes the preview too.
+- **Modal chrome** (all three modals): starfield + vignette backdrop, large TL+BR chamfer dialog (octagon for the Preview), header with a
+  gold diamond ornament (`.dialog-ornament`), gradient display title and a trim line underneath.
+
+## Aura name styles (`types.ts`, `auras.ts`, `ui.ts`, `style.css`)
+
+Rare, epic and legendary auras get a custom name treatment: type, gradient, glow and an emblem on each side. Common and uncommon names stay
+plain text in the aura's own color, so the amount of name flair climbs with the tier, like the 3D effects do. It is presentation only: `scene`, `effects`
+and `main` (`lookOf` / `AuraLook`) are unaffected.
+
+Data: `Aura.nameStyle?: NameStyle` in `auras.ts`. One style per aura, never shared; omitted means plain.
+
+DOM contract (`renderName(host, aura)` in `ui.ts` is the only place an aura name reaches the DOM):
+
+```
+<host data-name-style="eclipse">    host = .current-name | .row-name | .inspect-name | .slot-name | the Preview's .dialog-title
+  <span class="name-flair name-flair-start" aria-hidden="true"></span>
+  <span class="name-text">Eclipse</span>
+  <span class="name-flair name-flair-end" aria-hidden="true"></span>
+</host>
+```
+
+- Plain aura: the host holds bare text and has no `data-name-style` (the markup from before name styles). `renderName` also clears the key,
+  so a long-lived host (Current panel) can go from a styled aura back to a plain one.
+- `nameWriter(host)` wraps `renderName` for the long-lived hosts (Current, Inspect, Preview title) and skips the write while the aura id is
+  unchanged. Unrelated `update()` calls therefore never rebuild the name or restart its CSS animations. Rows and slots are rebuilt with their
+  lists, which is why they never animate by themselves.
+- The flair spans are `deco()` spans: aria-hidden, no data. Which look they get comes only from the host's style key.
+- **Spoiler-free:** the helper is only called from discovered-aura paths (latest roll, Recent rows, inspected aura, previewed aura,
+  discovered Index / Inventory slots). Locked Index slots never get a name, a style key, flair or any `name-*` class; they still read
+  `???` / "Undiscovered". Style keys are aura identity, so they exist in the DOM only for discovered auras.
+- **Color:** where a style below says "aura color", it reads the surface's `--c`, which `.aura-themed` points at the aura's `--aura`. So a name's
+  accent stops follow the aura's own palette, not its tier. The fixed stops (white, foam, ember, etc.) belong to the style.
+
+The nine styles (type tokens only: `--font-display` Cinzel Decorative, `--font-ui` Chakra Petch; no extra font is loaded):
+
+| Style      | Aura (tier)         | Type                                         | Color                                              | Flair                           | Motion (large contexts only)                       |
+| ---------- | ------------------- | -------------------------------------------- | -------------------------------------------------- | ------------------------------- | -------------------------------------------------- |
+| `tide`     | Tide (rare)         | Display 700, mixed case, tracking .07em      | Foam white, aura color, deep blue (vertical)       | Water drop                      | None                                               |
+| `frost`    | Frost (rare)        | UI face 700, uppercase, tracking .2em, small | White, ice, aura color (vertical)                  | Tall ice shard                  | None                                               |
+| `storm`    | Storm (rare)        | UI face 700, uppercase, .14em, skewed -9deg  | Pale blue, white, aura color, electric violet      | Lightning bolt                  | None                                               |
+| `aurora`   | Aurora (epic)       | Display 900, mixed case, .08em               | Mint, aura color, pink (wide gradient)             | Three light-curtain bars        | Gradient drifts slowly (10 s)                      |
+| `amethyst` | Amethyst (epic)     | Display 900, mixed case, .06em               | Hard-edged facets, pale lilac to aura color        | Hexagonal gem                   | Sheen band every 7 s                               |
+| `nebula`   | Nebula (epic)       | Display 700, mixed case, .12em               | Magenta, aura color, indigo                        | Four-point star                 | Sheen band every 7 s                               |
+| `eclipse`  | Eclipse (legendary) | Display 900, uppercase, .14em                | Aura color with pale-gold and amber bands          | Dark sun with corona            | Gradient flow (9 s), glow pulse (4 s), underline   |
+| `phoenix`  | Phoenix (legendary) | Display 900, mixed case, .1em                | Ember red, orange, gold, pale gold (vertical)      | Flame crest                     | Sheen (5 s), glow pulse (2.6 s), underline         |
+| `genesis`  | Genesis (legendary) | Display 900, uppercase, .16em                | White-gold with a faint prismatic drift            | Eight-ray compass, slow turn    | Gradient flow (7 s), glow pulse (3 s), underline   |
+
+Escalation: rare = static gradient, glow and a small emblem; epic = a slow sheen or drift and a larger emblem; legendary = flowing gradient,
+pulsing glow, an underline rule and the largest emblem.
+
+Per context (every host reads the same style; only the variables it overrides differ):
+
+| Context                         | Treatment                                                                                                                     |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Current panel                   | Full style, centered, emblems both sides. Revealed once per roll (`.current.flash` plays `name-reveal`)                       |
+| Inspect card                    | Full style, left aligned, tracking capped at .1em. Emblems are dropped on short landscape screens (height 520px or less)     |
+| Preview title                   | Full style, tracking capped at .08em. The dialog-title's own glow is turned off (the name carries it). Emblems dropped at 700px or less |
+| Index / Inventory slots         | Discovered only. Tracking capped at .06em, emblem after the name only, no self-running motion, sheen on hover                 |
+| Recent rows                     | The row's own type metrics (UI face, 700); only the gradient and glow carry over. No emblems, no motion, sheen on hover       |
+| Locked Index slots              | Nothing. No markup, no style key                                                                                              |
+
+CSS ("Aura name styles" section of `style.css`, after the preview pop-up and before Responsive):
+
+- A style is a `[data-name-style='x']` block that only sets `--n-*` variables on the host (`--n-font`, `--n-weight`, `--n-ls`, `--n-case`,
+  `--n-scale`, `--n-skew`, `--n-grad`, `--n-size`, `--n-glow`, `--n-rule`, `--n-anim`, `--n-flair`, `--n-shape`), plus flair size or glyph tweaks.
+  Shared rules (`.name-text`, `.name-flair`) consume them, and the contexts override the variables, so a style never needs per-context rules.
+- `.name-text` is gradient text (`background-clip: text`) over a sheen layer (`--sheen`). Glow is `filter: drop-shadow()` on `.name-text`, and
+  `text-shadow` is off there (a text-shadow would paint over the gradient). The two keyframes that move the gradient are `name-sheen` and
+  `name-flow`; the glow pulse is `name-glow`; Genesis' compass reuses `spin`.
+- Flair: `::before` is a soft halo, `::after` is the glyph with the `clip-path`, so the halo is not clipped.
+- Legibility floor: no gradient stop is darker than about 3:1 against the panel surfaces. `.name-text` has a little padding (cancelled by
+  margins) so tall swashes are not cut off by the clipped gradient. Palettes keep the primary bright (luma about 0.4 or more), so an aura color
+  used as a gradient stop stays above that floor.
+- Fallbacks: the transparent text fill sits behind an `@supports` check; an unknown style key falls back to a solid aura-colored name;
+  forced-colors mode uses plain system-colored text and no flair.
+- Frame engine: nothing here targets `.panel`, `.btn` or `.slot`, their `::before` / `::after`, `clip-path` or `backdrop-filter`. The only
+  pseudo-elements used belong to `.name-text` and `.name-flair`, which are not framed elements.
+- Adding a style: add the value to `NameStyle` (`types.ts`), set `nameStyle` on the aura (`auras.ts`), add its `[data-name-style]` block (and
+  flair tweaks) in `style.css`, and add a row to the style table above. Keep it unique to the aura and inside its tier family.
+
+## Stage and interaction (`scene.ts`)
+
+- Backdrop: vertical gradient background, distant star field, fog, grid floor, floor glow, rings, two-tier pedestal with a glowing lip.
+  There is deliberately **no ambient dust or sparkle field around the pedestal**: the aura effects are the only things moving near the
+  figure, so nothing competes with them. Do not add ambient particles back near the focal area.
+- Everything accent-colored (figure trim, point light, floor glow, rings, lip, aura effects) eases to one target color: the `AuraLook.color`,
+  which is the aura's own primary color (see Aura identity and rarity). One color for the whole stage means the aura's palette, the pedestal
+  and the lighting always agree and cannot clash. The stage's own colors and the figure's `accent` live in one list in `scene.ts`; the aura
+  effects' colors come from `fx.accent`, which is read every frame because it changes with the motif.
+- **Focal rig** (`scene.ts` + `figure.ts` + `effects.ts`): a `focal` group on the pedestal top (`PEDESTAL_TOP`) holding the figure's `root`
+  and an invisible cylinder `hitProxy` (pick volume for hover/click, since thin limbs are hard to hit). The aura effects are children of
+  the figure's anchors, managed by one `AuraFx`.
+  - **Figure** (`createFigure(color)` in `figure.ts`): stylized Roblox-like blocky humanoid, `FIGURE_HEIGHT` (1.85) tall, feet at local y = 0,
+    facing +z. Plain boxes only: box torso, box head with a visor face (glass plate, two glow eyes, mouth line), box arms and legs with
+    elbow / knee blocks, gloves and boots. Neutral suit colors; only the trim (belt, shoulder caps, chest core, visor eyes, head side
+    lights) takes the aura color. Every limb hangs from a pivot group placed at the real joint (full tree under Figure rig and poses). The legs
+    hang from `body`, so the feet stay planted while the upper body moves. `figure.update(ctx)` runs the idle (breathing, weight shift,
+    slow stance turn, head look-around, arm counter-swing) plus the roll pop (arms lift with elbows bending, trim flares, body scales about
+    the feet) and hover (slight scale and glow), then blends the active pose over it. The figure stands still otherwise: no spin, no bob.
+  - **Anchors**: `figure.anchors.ground | chest | head | handL | handR`. `ground` is the root (feet, never scaled or swayed), `chest` follows
+    the torso, `head` is the center of the head (follows the neck), `handL` / `handR` are the center of each glove (follow the whole arm chain).
+    Layers parent to anchors, never to limbs or joints, so they never depend on the rig's inner structure.
+  - **Aura layers**: an `AuraLayer` is `{ object, accent, update(ctx), dispose() }` (contract in `figure.ts`). `AuraFx` parents each layer
+    to an anchor (inside a holder group it scales for the grow/shrink transition), runs `update` every frame with a shared `FocalContext`
+    (`t`, `dt`, `pop`, `hover`), and exposes the layers' `accent` colors so the scene can ease them with the stage.
+    Always mounted: the halo (`chest`). Swapped: one motif layer (`ground`). The scene calls `fx.setMotif` from `applyLook`, which both
+    `triggerRoll` and `setLook` use.
+  - New per-aura visuals are new `AuraLayer`s in `effects.ts` plus a `case` in `createMotifLayer`, not changes to the figure or the render loop.
+- Orbit camera around the figure's center (`FOCAL_CENTER_Y`): drag to orbit and tilt (tilt clamped), mouse wheel to zoom (clamped), slow drift after 5s idle. Camera framing: the home distance is the old comfortable value (7.2 landscape, 10 portrait) or, if larger, the distance at which
+  `STAGE_HALF_W` (2.7: Genesis' shock rings reach about 2.2 at the peak of a pop, plus margin) fits across the screen, clamped to the
+  zoom range (`RADIUS_MIN` 4.5 to `RADIUS_MAX` 13). Narrow phones therefore back off instead of cropping the widest effect. It is
+  recomputed on resize until the player zooms by hand, and used by Reset view. Fog (11 to 26) does not noticeably dim the figure at 13.
+- Hovering the figure (its `hitProxy`) shows a pointer cursor and a small scale-up. A click or tap (pointer moved under 5px) calls `onFocalClick`.
+- Preview renderer: separate `WebGLRenderer` (transparent background) with its own scene and camera, created by `showPreview` and
+  destroyed by `hidePreview`, so only one extra WebGL context exists and only while the preview is open. The figure (same blocky rig, never posed) is built by
+  `createFigure` and the halo and motif effect by `createAuraFx` (tinted once, since the preview never eases colors); both are disposed with
+  the preview. It borrows the main scene's glow texture (owned and disposed by the main scene). The effect rides on the turntable with the
+  figure. Different auras share one figure and differ by color and effect.
+
+## Figure rig and poses (`figure.ts`)
+
+Rig (each name is a pivot group at the joint; `figure.joints[name]` returns it):
+
+```
+root                         feet at y = 0 (anchor `ground`)
+└ body                       joint `body`: turn / tilt about the feet; scaled by pop/hover
+  ├ hipL, hipR               joints `hipL` / `hipR` at hip height (y 0.82, x ±0.115)
+  │   └ knee                 joints `kneeL` / `kneeR` (thigh 0.41 above, shin + boot 0.41 below)
+  └ hips                     joint `hips`: pelvis, weight shift, `hipsOffset` (crouch)
+    └ spine                  joint `spine`: torso, belt, chest plate and core (anchor `chest` at spine y 0.38)
+      ├ neck                 joint `neck` (y 0.62): head center 0.18 above it (anchor `head`)
+      └ shoulderL, shoulderR joints at y 0.58, x ±0.32: upper arm + cap (0.31), then
+          └ elbow            joints `elbowL` / `elbowR`: forearm + glove (0.31); anchors `handL` / `handR`
+```
+
+Pose API (all in `figure.ts`, exposed by the stage through `scene.setPose`):
+
+- `JOINT_NAMES` / `JointName`: `body, hips, spine, neck, shoulderL/R, elbowL/R, hipL/R, kneeL/R`.
+- `Pose`: `{ joints?: Partial<Record<JointName, { x?, y?, z? }>>, hipsOffset?: { x?, y?, z? } }`. Joint values are **absolute radians** (Euler XYZ,
+  joint-local). An axis or joint that is left out keeps the procedural idle / pop on it, so a pose can be as small as `{ joints: { neck: { y: 1 } } }`.
+- `PoseOptions`: `{ weight = 1, blend = 0.3 }`. `weight` 0 is pure idle, 1 replaces the idle on the named axes; `blend` is seconds to settle (0 snaps).
+- `figure.setPose(pose, options?)`, `figure.clearPose(blend?)`, `figure.isPosed()`. Blending is per axis and eased, so calling `setPose` again
+  mid-pose cross-fades (no snap) and axes entering or leaving a pose fade rather than pop. `update` allocates nothing.
+- Presets: `POSE_HANDS_UP`, `POSE_BOW`. Keyframed sequences are a future layer **on top of** `setPose`: a sequencer calls it (through `scene.setPose`,
+  driven from `main`) and never touches the meshes.
+- Sign conventions (figure faces +z, its left is +x): `x` positive tips the top of a part forward (nod down, lean in) and swings arms/legs **back**,
+  so raise arms forward with negative `x`; elbows bend forward with negative `x`, knees bend with positive `x`. `y` positive turns toward +x.
+  For limbs hanging down, `shoulderL` +`z` swings the arm out and `shoulderR` -`z` does. Right-side joints are not mirrored for you.
+- Crouching: lower `hipsOffset.y` and bend `hipL/R` (negative `x`) and `kneeL/R` (positive `x`) together. Feet are not auto-planted.
+- Rules: `figure.ts` stays free of DOM, tiers and game state. Aura layers never read joints or poses; they mount on anchors only, so any pose
+  works with any layer. Idle arm and elbow values (pop reach about 0.75 from the figure's axis) stay inside the radii of the effect
+  layers (everything that circles the figure at arm height sits at 0.8 to 1.2 from the axis; the tightest are the Tide chest wave at 0.82 and
+  the Pebble rocks at 0.8 and up), so a pose that keeps the hands within about 0.75 of the axis will not clip them.
+
+## Aura roster (`src/auras.ts`)
+
+15 auras, three per tier, in Index order. Weights total 1000, so a weight is "per mille" (chance = weight / 10 %), and the rarest aura
+(Genesis, weight 1) is exactly **1 in 1,000**. Tier totals are 60 / 25 / 10 / 4 / 1 %, unchanged from the original five-aura set; each
+tier is split three ways. "1 in N" values are rounded for display.
+
+| #  | Aura     | Tier      | Motif     | Name style | Primary    | Secondary  | Weight | Chance | About 1 in |
+| -- | -------- | --------- | --------- | ---------- | ---------- | ---------- | -----: | -----: | ---------: |
+| 1  | Pebble   | common    | `stone`   | -          | `0xc9a37a` | `0x8d7459` |    250 |  25.0% |          4 |
+| 2  | Mist     | common    | `mist`    | -          | `0xb8b2e0` | `0xe6e3f7` |    200 |  20.0% |          5 |
+| 3  | Breeze   | common    | `wind`    | -          | `0xd6e4ee` | `0x9fb8cc` |    150 |  15.0% |          7 |
+| 4  | Sprout   | uncommon  | `leaf`    | -          | `0xa8e04a` | `0x4fae45` |    110 |  11.0% |          9 |
+| 5  | Blossom  | uncommon  | `bloom`   | -          | `0xff8fb8` | `0xffd3e4` |     80 |   8.0% |         13 |
+| 6  | Firefly  | uncommon  | `firefly` | -          | `0xffe14d` | `0xffa63a` |     60 |   6.0% |         17 |
+| 7  | Tide     | rare      | `water`   | `tide`     | `0x1fb8d8` | `0x1768c9` |     45 |   4.5% |         22 |
+| 8  | Frost    | rare      | `frost`   | `frost`    | `0xcfeeff` | `0x8fd0ff` |     30 |   3.0% |         33 |
+| 9  | Storm    | rare      | `storm`   | `storm`    | `0x8fa2ff` | `0xffe566` |     25 |   2.5% |         40 |
+| 10 | Aurora   | epic      | `sky`     | `aurora`   | `0x5dffc0` | `0xc27bff` |     20 |   2.0% |         50 |
+| 11 | Amethyst | epic      | `crystal` | `amethyst` | `0xc06cff` | `0xf0d4ff` |     12 |   1.2% |         83 |
+| 12 | Nebula   | epic      | `nebula`  | `nebula`   | `0xff5fb0` | `0x5a6bff` |      8 |   0.8% |        125 |
+| 13 | Eclipse  | legendary | `eclipse` | `eclipse`  | `0xff8a2b` | `0xffe3a0` |      6 |   0.6% |        167 |
+| 14 | Phoenix  | legendary | `phoenix` | `phoenix`  | `0xff4d3a` | `0xffb347` |      3 |   0.3% |        333 |
+| 15 | Genesis  | legendary | `genesis` | `genesis`  | `0xffeaa8` | `0x9fd8ff` |      1 |   0.1% |      1,000 |
+
+Rarity colors (`TIER_COLORS`, used only for the tier label, tier pill and rarity badges in `ui`): common grey `0x9aa3b2`, uncommon green `0x5fd68a`,
+rare blue `0x4aa8ff`, epic violet `0xb26bff`, legendary gold `0xffb938`. They no longer tint anything in 3D and no longer color an aura's own
+frames or name. **Identity belongs to the aura**: each aura has its own motif and its own palette, never shared, chosen for its theme
+(Phoenix is ember red, Storm is thunder periwinkle with a bolt-yellow accent) and not for its tier.
+
+Roster rules:
+
+- Array order = Index order: by tier (common to legendary), and inside a tier by weight, most common first.
+- Weights must keep totalling 1000. The rarest weight is 1.
+- Tiers never overlap: the lowest weight in a tier is higher than the highest weight in the next rarer tier (150 > 110, 60 > 45,
+  25 > 20, 8 > 6), so a higher tier always means rarer, for every aura in it.
+- Inside a tier, the most common aura holds a growing share as prestige rises (42, 44, 45, 50, 60 % of the tier), which leaves a
+  sharper chase aura at the bottom of each tier.
+- Name styles: rare, epic and legendary auras carry a `nameStyle` (see Aura name styles); common and uncommon stay plain.
+- Palettes: every aura has a `palette` with its own primary (no two auras share one). Keep the primary bright (luma about 0.4 or more) and away
+  from near-black, because the whole stage eases to it; `main.stageColorOf` lifts anything darker, but the data should not rely on that.
+  The primary does not have to resemble the tier color.
+- Index numbers are array positions (1-based), so inserting an aura renumbers everything after it. The inventory is keyed by `id`, so ids
+  are the stable key: once persistence exists, never rename or remove an id.
+- Adding an aura: put it in `AURAS` in the right place, rebalance weights to 1000, give it a `palette`, add its motif to `AuraMotif`, add its layer and `case` in
+  `effects.ts`, add a `nameStyle` if its tier is rare or above (types, CSS block and table row), and update this table and the Aura effects table.
+
+## Aura effects (`effects.ts`)
+
+One `AuraLayer` per motif, all in figure space (feet at y = 0), all mounted on the `ground` anchor by `AuraFx`. Every layer reads from any
+camera angle and responds to a roll (`pop`): it speeds up and spreads a little, then settles. All 15 are built. Layers take their color from
+the stage's one eased accent (the aura's primary color), through `accent`; they know nothing about tiers or palettes.
+
+**Tier escalation.** Color now belongs to each aura, so the *amount going on* is what tells tiers apart (and the motif tells auras apart):
+
+| Tier      | Objects (approx.) | What a layer is made of                                                                                         |
+| --------- | ----------------: | --------------------------------------------------------------------------------------------------------------- |
+| common    |            3 to 7 | One idea, clean and light                                                                                       |
+| uncommon  |            8 to 13 | One idea with a little more life (a second motion, a center piece, a pulse)                                    |
+| rare      |           11 to 24 | Two or three cooperating parts: a primary orbit plus a secondary ring, ground element or accents                |
+| epic      |            7 to 19 | Several parts with their own motion and a focal piece (head-height crystal, painted textures, counter-rotation) |
+| legendary |           18 to 30 | Layered showpieces: ground, body and above-the-head parts, widest pop spread. Genesis is the cap (30)           |
+
+Object counts are meshes + sprites + points + lines (the epic range is lower because Aurora and Nebula use few, large, textured surfaces).
+
+| Motif     | Aura (tier)         | Objects | Effect                                                                                                                                                      |
+| --------- | ------------------- | ------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stone`   | Pebble (common)     |       6 | Faceted rocks (dodecahedron / icosahedron) orbiting a slightly tilted ring at waist height, tumbling and bobbing                                            |
+| `mist`    | Mist (common)       |       3 | Three flat fog bands (a canvas-painted blotchy ring, normal blending, low opacity) at knee, waist and shoulder height, turning slowly and breathing; the middle is clear so the figure stays visible |
+| `wind`    | Breeze (common)     |       7 | Three long tapered streaks (curved vertex-faded bands) swirling at different heights in opposite directions, plus four short quick ones; heads are brighter than tails |
+| `leaf`    | Sprout (uncommon)   |       9 | Leaves spiraling up from the feet past the head, scaling in and out, facing outward and fluttering                                                          |
+| `bloom`   | Blossom (uncommon)  |      13 | A flower of 8 flat petals around the feet that opens and closes (alternate petals lag), a glow disc at its center, and 4 petals that lift off, tumble and fade |
+| `firefly` | Firefly (uncommon)  |       8 | Eight glow sprites wandering on slow loops (angle swing, radius wobble, bobbing) at staggered heights, each pulsing on its own phase                        |
+| `water`   | Tide (rare)         |      22 | Three traveling wave lines (chest, hip, shoulder; different crest counts, the hip one runs backward) with 16 beads riding them, plus 3 ripple rings across the pedestal top |
+| `frost`   | Frost (rare)        |      24 | 6 chest-height ice shards (octahedra, points outward, rolling) and 6 smaller low shards turning the other way; 2 frosted ground rings (one pulsing); 6 ice spikes growing on the ground; 4 twinkling glints at shard tips |
+| `storm`   | Storm (rare)        |      11 | Two tilted electric rings (waist, chest-high) turning against each other, 4 jagged bolts redrawn at 14 Hz along them (geometry rewritten, with flash sprites), and a ground glow that brightens with each strike |
+| `sky`     | Aurora (epic)       |       7 | 3 inner and 2 taller outer additive light curtains (outer ones counter-rotate), a tilted crown ring over the head, and 30 soft motes rising                 |
+| `crystal` | Amethyst (epic)     |      19 | 5 hexagonal crystals (translucent shell + additive core) floating in a staggered ring, one large crystal turning over the head with a glow and 4 circling sparks, 2 hexagonal rings on the ground turning against each other. Shell emissive and cores pulse together |
+| `nebula`  | Nebula (epic)       |       8 | 3 painted spiral-galaxy discs (waist, knees, overhead) at different tilts, rotating at different rates (the overhead one backward), 4 twinkling star beads riding them, and a bright core overhead. Three canvas textures, cleared in the middle so the figure shows |
+| `eclipse` | Eclipse (legendary) |      18 | A black sun with a corona above the head, two crossed 6-ray fans starting at its limb, and two thin tilted rings at chest height precessing against each other, each with a bright bead |
+| `phoenix` | Phoenix (legendary) |      23 | Two wings behind the shoulders, each a fan of 5 primary and 4 secondary flame blades (flap changes both the sweep and the fan spread, flare on pop), a 3-blade crest on the head, a broad back glow, and 6 embers rising |
+| `genesis` | Genesis (legendary) |      30 | The showpiece: a floor glow disc, 3 shock rings pulsing outward in sequence, a turning compass of 8 floor rays, a crown of 12 rays above the head with a core, a tilted ring and 2 beads, a ring scanning down and up the figure, and 12 sparks rising. Widest pop spread |
+
+Shared building blocks in `effects.ts` (module-private; new layers should reuse them rather than re-invent):
+
+- `ownership()` / `own(item)`: register anything with a `dispose()`; the layer's `dispose` is just `release`.
+- `glowSprite(own, glow, color, opacity)`: tinted additive sprite on the shared glow texture. `additiveMaterial(own, color, opacity, params?)`:
+  tinted additive double-sided mesh material (`fog: false`, `depthWrite: false`; `params` can add a `map` or `vertexColors`).
+- `bladeGeometry(w, tipFade)`: tapered flame / ray blade in the XY plane (root at the origin, tip at (0, 1)), vertex-faded toward the tip. Scale it
+  per blade, aim it with a pivot group. Bake `rotateX` into it for blades that lie on the floor.
+- `streakGeometry(arc, halfHeight, segments, headAtEnd)`: curved tapering band on the unit cylinder, vertex-faded, brighter at its head.
+- `createRiser(own, glow, color, options)`: a few soft points rising from the feet with per-point fade (used for embers and sparks). Not an ambient field:
+  counts are 6 to 12 and they belong to one motif.
+- Canvas textures (painted at mount, owned and disposed by the layer): `curtainTexture`, `coronaTexture`, `mistTexture`, `nebulaTexture(seed, arms, hole)`.
+
+Effect rules (also in the file header):
+
+- A layer owns and disposes everything it creates except the shared `glow` texture (owned by the scene). Layers never touch the figure's meshes.
+- Every color that should follow the accent goes in `accent` (material colors and emissive colors; sprite, point and line materials too).
+- Scatter is deterministic (`hash(seed)`), not `Math.random`, so an effect looks the same each time it mounts. Anything that flickers (storm bolts) derives
+  its randomness from a time step through `hash`, never from `Math.random`.
+- Additive materials set `fog: false`. Geometry rewritten every frame (wave lines, mote points, storm bolts) sets `frustumCulled = false`.
+- `update` allocates nothing: no array literals, spreads, closures, `new` or `Array.from` inside it. Per-layer lists (`shards`, `curtains`, ...) are built once at mount.
+- Layers that speed up on `pop` and drive sines from time keep their **own accumulated `clock`** (`clock += dt * (1 + pop * k)`) instead of multiplying `t`,
+  so a roll never makes a phase jump. Layers whose motion is angle-integrated (`angle += dt * speed`) already behave this way.
+- Effects that need a texture beyond `glow` paint it on a canvas and dispose it themselves.
+- Keep clear of the hands: wherever the arms can reach, stay at least 0.8 from the axis (see Figure rig and poses). Parts above the head or behind the back
+  (Phoenix wings sit at z = -0.3 behind the shoulder line and start at x = +-0.16, hidden by the torso) are the exception.
+- No ambient dust or sparkle field around the pedestal. Motes, embers and sparks are allowed only as part of a motif and ride on the figure.
+- Spoiler-free: the scene is only ever given a look for an aura the player has rolled (latest roll, the inspected aura, a previewed aura),
+  so an undiscovered aura's effect and color are never shown. `main` is the only place that builds a look.
+
+Known assumptions (not verifiable from the effect code alone): Genesis' shock rings reach about 2.2 from the axis at the peak of a pop and its floor rays about 1.75; if the
+pedestal top is narrower, scale `shock.mesh.scale` and the floor ray offset in `createGenesisLayer`. The effects were typechecked under `strict` and smoke-tested for
+finite values, allocation and disposal, but not yet reviewed visually in the running scene. The framing constants in `scene.ts` (`STAGE_HALF_W`,
+`PREVIEW_REACH_DEFAULT`, `PREVIEW_REACH`, `PREVIEW_HALF_H`) are built on those same reach estimates; if an effect's reach changes, update them (only Genesis has an override).
+
+## Data flow
+
+All UI updates go through `main.render()`, which calls `ui.update(state)` and then `syncPreview()`.
+
+Roll:
+
+1. User clicks Roll (or presses `R`) -> `main.roll()`.
+2. `main` ignores the roll if `activeView !== 'none'` or `previewId !== null`; otherwise it calls `rollAura(AURAS)` (`rng`) -> `RollResult`.
+3. `main` updates `GameState`: `latest`, `recent` (capped), `collection` (id -> count), and clears `selectedId`.
+4. `main` calls `render()` and `scene.triggerRoll(lookOf(result.aura))`. `lookOf` takes the aura's own `palette.primary` (through `stageColorOf`) and
+   its `motif`. The scene retints to that color, swaps the motif effect and pops.
+5. `ui.update` calls `themeBy(current, aura)` (sets `--tier`, `--aura`, `--aura-2` and `aura-themed` on the Current panel), writes the texts
+   (the tier label from `TIER_LABELS`, the name through `nameWriter`, so a styled name gets its `data-name-style` markup and a plain one reverts
+   to bare text), and restarts the `flash` class (burst, rays, frame flash, and the styled-name reveal). The frame and name show the aura's color;
+   the tier label shows the rarity color.
+
+Modal toggle (Index / Inventory):
+
+1. User clicks the button, the close button, or the backdrop -> `ui` calls `onToggleIndex` / `onToggleInventory` given by `main`.
+   `I`, `B` and `Escape` are handled by a `keydown` listener in `main`.
+2. `main.setView(...)` sets `state.activeView`, **clears `previewId`**, and calls `render()`.
+3. `ui` shows/hides the modals and builds the open modal's grid from `state.collection`.
+
+Preview:
+
+1. User clicks a discovered Index slot -> `ui` calls `onPreviewAura(id)`.
+2. `main.previewAura(id)` ignores the call unless `activeView === 'index'` and the aura is discovered, sets `state.previewId`, and calls `render()`.
+3. `ui.update` fills and shows the preview modal (only for a discovered aura, themed with `themeBy`), marks the Index `inert`, and moves focus to the preview's close button.
+4. `main.syncPreview()` sees `previewId` changed, always calls `scene.hidePreview()` first, then, only if `findDiscovered(previewId)` returns an
+   aura, calls `scene.showPreview(ui.previewHost, lookOf(aura))` (the host is visible by then). The preview shows that aura's own color and motif effect.
+5. Closing (x, backdrop, or `Escape`) -> `onPreviewAura(null)` -> `previewId = null` -> `render()` -> `syncPreview()` calls `scene.hidePreview()`.
+   `ui` returns focus to the originating Index slot.
+
+Inspect:
+
+1. User clicks a Recent row, an Inventory slot, or the focal object (scene calls `onFocalClick`, which `main` maps to the aura shown on the
+   stage: the inspected one if any, otherwise the latest roll; so clicking the figure while inspecting releases the inspection).
+2. `main.selectAura(id)` ignores undiscovered ids (`findDiscovered`). With no modal open it toggles `selectedId` (same id or `null` clears);
+   with a modal open (Inventory as a picker) it always selects `id`. Whenever something is selected it closes any modal and the preview.
+   Then it calls `render()`.
+3. `main.syncLook()` calls `scene.setLook(...)` with the look of the inspected aura (`findDiscovered(selectedId)`), else of the latest roll, else `null` (idle: idle tint,
+   halo only). So the stage's color and effect always follow what is being inspected.
+
+Escape order: closes the preview first, then the open modal, then clears the inspected aura.
+
+Camera: Reset view button -> `onResetCamera` -> `main` calls `scene.resetCamera()`. Drag, zoom and hover are internal to `scene`.
+
+`main.ts` is the only file that knows about all modules. `rng`, `scene` and `ui` never import each other.
+
+## Conventions
+
+- Add new aura data in `auras.ts` only. Add new shared shapes in `types.ts` only.
+- `rng.ts` stays pure and testable (random source is injectable).
+- `scene.ts` exposes a small controller object; internals stay private. Input that needs game meaning goes out through `SceneOptions` callbacks.
+  Anything Three.js stays in the scene-side modules (`scene.ts`, `figure.ts`, `effects.ts`): `ui` only exposes a host element, `main` hands it to the
+  scene, and neither imports `three`. `figure.ts` knows nothing about auras, tiers or game state; it takes a color and a `FocalContext`.
+  `effects.ts` reads only the `AuraMotif` type; palettes, tiers and aura data reach the scene as an `AuraLook` built by `main`.
+- Aura set: 15 auras, three per tier (see Aura roster). Weights total 1000 so each reads as per-mille, and the rarest aura (Genesis) is 1 in 1,000.
+  Rarity (`tier`, `weight`) and identity (`motif`, `palette`, `nameStyle`) are separate: an aura's look never has to match its tier color, and each
+  aura has its own motif and palette, never shared. Add or change auras in `auras.ts` only, following the roster rules.
+- A new motif needs three things: the value in `AuraMotif` (`types.ts`), a layer in `effects.ts`, and its `case` in `createMotifLayer`
+  (the switch is exhaustive, so the build fails until it exists).
+- Every effect is an `AuraLayer` (own resources, own `dispose`) mounted by `AuraFx` (`createAuraFx`). The stage and the preview both use it,
+  so they cannot drift apart. Layers never touch the figure's meshes. The scene never builds layers itself.
+- Keep effects readable and escalating: common / uncommon a handful of objects, rare and epic richer (secondary rings, ground elements, a focal piece),
+  legendary up to about 30 (Genesis is the cap). No ambient particle fields, nothing that hides the figure, and a new layer must fit its tier's weight
+  (see the tier table under Aura effects).
+- `ui.ts` renders from a `GameState`; it holds no game logic. User intent goes out through `UIHandlers`; `main` decides what happens.
+- Colors reach the CSS through custom properties set only on elements for discovered auras, by `themeBy` in `ui.ts` (the only writer):
+  `--tier` is the rarity color (tier label, tier pill), `--aura` / `--aura-2` are the aura's own colors, and the class `aura-themed` switches the
+  surface's accent. CSS reads the accent through `--c: var(--tier, <fallback>)` by default; the aura-identity block at the end of `style.css`
+  repoints `--c` at `--aura` for `.aura-themed` surfaces and keeps `.current-tier`, `.tier-pill` and `.slot-tier` on `--tier`. Surfaces without an aura
+  (idle Current panel, locked slots) fall back to the violet default. Anything new that should show an aura's color reads `--c` or `--aura`;
+  anything that shows rarity reads `--tier`.
+- Index/locked slots and the preview must not receive undiscovered aura data (name, tier, color, odds, motif, name style) to avoid spoilers.
+  On the scene side this is enforced in `main` by one gate: `findDiscovered(id)` returns an aura only if `collection.get(id) > 0`, and `syncLook`,
+  `syncPreview`, `previewAura` and `selectAura` all go through it before anything reaches `lookOf`. The only other `lookOf` call is in `roll()`,
+  after the rolled aura has been counted. `triggerRoll`, `setLook` and `showPreview` therefore only ever receive a look for a discovered aura.
+  On the DOM side, `themeBy` and `renderName` are only called on discovered-aura paths, so a locked slot has no color vars, no `aura-themed` class,
+  no name and no style key. Decorative spans created with `deco()` in `ui.ts` are `aria-hidden`, styled only in CSS, and never carry aura data.
+- Modal stacking: Index and Inventory are mutually exclusive and sit at `--z-modal`; the Preview sits at `--z-preview` above them. The layer
+  underneath is `inert` while a layer above it is open. Escape and backdrop clicks only ever close the topmost layer.
+- Any state change that can close a preview goes through `main.render()` so the scene preview is always unmounted with it.
+- Disposal: every scene-side owner disposes what it creates. The scene's `dispose()` hides the preview, stops the loop, removes its listeners,
+  disposes `fx` then `figure`, then its tracked resources, then force-releases the WebGL context. The preview disposes in reverse creation order.
+  `main`'s Vite `dispose` hook removes the `keydown` listener, calls `scene.dispose()` and removes `sceneRoot` / `uiRoot`, so a hot reload
+  neither duplicates the roots nor leaks contexts.
+- **Frame engine (`style.css`)**: `.panel`, `.btn` and `.slot` are drawn with `::before` (frame) and `::after` (inset surface), both
+  clipped to a chamfered silhouette via `clip-path` using the shared `--k` variable. The glow is a `filter: drop-shadow()` on the element
+  itself (not clipped). Consequences: do not use `::before` / `::after` on these elements for anything else (add a `deco()` span
+  instead), do not put `clip-path` or `overflow: auto` on the framed element itself (scroll an inner element such as `.list` or
+  `.dialog-body`), and do not use `backdrop-filter` on panels (the filter makes the panel a backdrop root, so it would blur nothing).
+  The aura-identity block only sets custom properties on these elements.
+- New silhouettes are added by giving a selector the `--cut` / `--bw` variables and listing it in the matching `clip-path` rule in `style.css`.
+- Fonts come only from `--font-display` (Cinzel Decorative) and `--font-ui` (Chakra Petch); load changes go in `index.html`. Name styles stay on
+  these two tokens and differ by weight, case, tracking and skew.
+- Aura names reach the DOM only through `renderName` / `nameWriter` in `ui.ts`, and only for discovered auras. Their look lives in `style.css`
+  ("Aura name styles"); `ui.ts` only writes the `data-name-style` key and the markup contract. A new name style needs three things: the value in
+  `NameStyle` (`types.ts`), `nameStyle` on the aura (`auras.ts`), and its `[data-name-style]` block in `style.css`.
+- `prefers-reduced-motion` disables all CSS animation and transitions (the burst, breathing glow, sheens and name-style motion are all pure CSS). The
+  aura-identity block adds none (custom properties only), so it needs no reduced-motion rule. The 3D scene and its effects are not covered by it yet.
+- Figure changes go through the rig: new motion is a new `Pose` (or idle tweak in `update`), not new mesh code. Keep the figure's height at
+  `FIGURE_HEIGHT` and its anchors stable, because every aura layer is positioned in figure space against them.
+- Update this file whenever a file is added or a shared type, controller method, UI interaction or data-flow step changes.
+
+## Not yet implemented
+
+A visual pass on the 15 effect layers in the running scene (tuning only: sizes, opacities, speeds), and the same for the nine name styles
+(sizes, glow strength, motion speed; they were only checked in a headless browser with fallback fonts, so the real Cinzel Decorative and
+Chakra Petch widths will differ a little). The new aura palettes have not been reviewed in the running scene either (check contrast of each
+`--aura` against the panel surfaces and the look of the stage lights, especially the pale ones: Breeze, Frost, Genesis). `palette.secondary` is
+exposed to CSS as `--aura-2` but nothing consumes it yet, and the scene cannot take it until `AuraLook` grows a field for it. Also:
+post-processing and shaders, a dedicated roll burst in 3D (effects only speed up and spread on `pop`; there is no tier-specific burst),
+keyframed cutscene sequencing (the pose hooks exist, nothing plays sequences yet), persistence, progression, audio, luck/modifiers,
+reduced-motion handling for the 3D scene.

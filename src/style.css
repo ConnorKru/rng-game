@@ -1,0 +1,1931 @@
+/*
+ * VISUAL SYSTEM: "cosmic arcade relic" HUD
+ *
+ * Frames: every .panel, .btn and .slot is drawn with two pseudo-elements.
+ *   ::before = the frame (gold + --tier gradient), ::after = the inset surface.
+ *   Both are clipped to a chamfered silhouette with clip-path, and share one polygon via --k
+ *   (::before uses --cut, ::after uses a slightly smaller cut so the trim stays even).
+ *   The element itself has no clip-path, so `filter: drop-shadow()` on it follows the silhouette and
+ *   gives the glow halo. Because of that filter, panels use opaque-ish surfaces (no backdrop-filter).
+ *   Do not use ::before/::after on these elements for anything else; use a .deco span in ui.ts.
+ *
+ * Silhouettes:
+ *   TL+BR chamfer : Recent, Index/Inventory dialogs, Index/Inventory/secondary buttons
+ *   TR+BL chamfer : Inspect card
+ *   Octagon       : Current panel, Preview dialog, close buttons
+ *   Hex lozenge   : Roll, Reset view, Camera hint
+ *   TR corner cut : aura slots
+ *
+ * Tier accent: --tier (set inline by ui.ts, only for discovered auras) feeds --c on every surface.
+ * Aura names: discovered rare / epic / legendary auras get a custom name treatment ("Aura name styles", below the preview
+ *   pop-up). It lives on name hosts and the .name-text / .name-flair spans inside them, never on .panel / .btn / .slot or
+ *   their pseudo-elements, and only exists in markup ui.ts writes for discovered auras: locked Index slots carry no style key.
+ * Scrolling happens in inner elements (.list, .dialog-body), never on a framed element, so the pseudo frames stay put.
+ *
+ * Layout zones (nothing overlaps at any width):
+ *   desktop  : Recent top-left, Inspect top-right, Roll panel bottom-center, Camera hint bottom-right
+ *   <= 700px : Recent becomes a strip across the top, Camera hint sits under it on the right,
+ *              Inspect rises above the Roll panel, Roll panel spans the width
+ * Modals (z-index 20) always sit above the HUD (z-index 1-5).
+ * The aura preview pop-up (z-index 30) stacks above the Index modal it was opened from.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Palette */
+  --void: #07041a;
+  --abyss: #0d0728;
+  --nebula: #1b0f45;
+  --violet: #8a63ff;
+  --violet-soft: #b9a2ff;
+  --gold: #f6cd72;
+  --gold-deep: #a9702a;
+  --ice: #6ff0ff;
+  --rose: #ff5fa8;
+  --text: #f6f1ff;
+  --muted: #b0a6d6;
+  --dim: #75699e;
+  --line: rgba(185, 162, 255, 0.16);
+  --line-strong: rgba(185, 162, 255, 0.34);
+
+  /* Shared bits */
+  --sheen: linear-gradient(105deg, transparent 40%, rgba(255, 255, 255, 0.3) 50%, transparent 60%);
+  --gutter: 16px;
+  --z-hud: 1;
+  --z-inspect: 5;
+  --z-modal: 20;
+  --z-preview: 30;
+
+  /* Type */
+  --font-display: 'Cinzel Decorative', 'Cinzel', Georgia, 'Times New Roman', serif;
+  --font-ui: 'Chakra Petch', 'Rajdhani', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+
+  font-family: var(--font-ui);
+  color: var(--text);
+  background: var(--void);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Make the `hidden` attribute win over display rules */
+[hidden] {
+  display: none !important;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+#app {
+  position: relative;
+}
+
+.scene-root {
+  position: absolute;
+  inset: 0;
+}
+
+.scene-root canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ui-root {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* ---------- Frame engine (shared by .panel, .btn, .slot) ---------- */
+
+:is(.panel, .btn, .slot) {
+  --c: var(--tier, var(--violet-soft));
+  --cut: 18px;
+  --bw: 2px;
+  position: relative;
+  isolation: isolate;
+}
+
+:is(.panel, .btn, .slot)::before,
+:is(.panel, .btn, .slot)::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+}
+
+:is(.panel, .btn, .slot)::before {
+  --k: var(--cut);
+  inset: 0;
+  background: var(--frame);
+}
+
+:is(.panel, .btn, .slot)::after {
+  --k: calc(var(--cut) - var(--bw) * 0.6);
+  inset: var(--bw);
+}
+
+/* Silhouette: TL + BR chamfer (default) */
+:is(.panel, .btn)::before,
+:is(.panel, .btn)::after {
+  clip-path: polygon(
+    var(--k) 0,
+    100% 0,
+    100% calc(100% - var(--k)),
+    calc(100% - var(--k)) 100%,
+    0 100%,
+    0 var(--k)
+  );
+}
+
+/* Silhouette: TR + BL chamfer */
+.inspect::before,
+.inspect::after {
+  clip-path: polygon(
+    0 0,
+    calc(100% - var(--k)) 0,
+    100% var(--k),
+    100% 100%,
+    var(--k) 100%,
+    0 calc(100% - var(--k))
+  );
+}
+
+/* Silhouette: octagon */
+.current::before,
+.current::after,
+.preview .dialog::before,
+.preview .dialog::after,
+.btn-icon::before,
+.btn-icon::after {
+  clip-path: polygon(
+    var(--k) 0,
+    calc(100% - var(--k)) 0,
+    100% var(--k),
+    100% calc(100% - var(--k)),
+    calc(100% - var(--k)) 100%,
+    var(--k) 100%,
+    0 calc(100% - var(--k)),
+    0 var(--k)
+  );
+}
+
+/* Silhouette: hex lozenge */
+.btn-primary::before,
+.btn-primary::after,
+.btn-compact::before,
+.btn-compact::after,
+.hint::before,
+.hint::after {
+  clip-path: polygon(
+    var(--k) 0,
+    calc(100% - var(--k)) 0,
+    100% 50%,
+    calc(100% - var(--k)) 100%,
+    var(--k) 100%,
+    0 50%
+  );
+}
+
+/* Silhouette: slot (top-right corner cut) */
+.slot::before,
+.slot::after {
+  clip-path: polygon(0 0, calc(100% - var(--k)) 0, 100% var(--k), 100% 100%, 0 100%);
+}
+
+/* ---------- Panels ---------- */
+
+.panel {
+  --frame: linear-gradient(
+    135deg,
+    var(--gold) 0%,
+    var(--c) 30%,
+    color-mix(in srgb, var(--c) 35%, #000) 55%,
+    var(--c) 80%,
+    var(--gold) 100%
+  );
+  position: absolute;
+  z-index: var(--z-hud);
+  pointer-events: auto;
+  padding: 16px 20px;
+  color: var(--text);
+  filter: drop-shadow(0 0 14px color-mix(in srgb, var(--c) 38%, transparent)) drop-shadow(0 16px 20px rgba(0, 0, 0, 0.6));
+  transition: filter 0.4s ease;
+}
+
+/* Surface: corner brackets, top glow, scanlines, deep violet fill, double-line inner trim. */
+.panel::after {
+  background-image:
+    linear-gradient(var(--c), var(--c)),
+    linear-gradient(var(--c), var(--c)),
+    linear-gradient(var(--c), var(--c)),
+    linear-gradient(var(--c), var(--c)),
+    radial-gradient(90% 70% at 50% 0%, color-mix(in srgb, var(--c) 20%, transparent), transparent 70%),
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.028) 0 1px, transparent 1px 4px),
+    linear-gradient(180deg, rgba(27, 14, 70, 0.96) 0%, rgba(10, 5, 32, 0.97) 100%);
+  background-repeat: no-repeat;
+  background-size: 16px 2px, 2px 16px, 16px 2px, 2px 16px, 100% 100%, 100% 100%, 100% 100%;
+  background-position:
+    top 9px right 9px,
+    top 9px right 9px,
+    bottom 9px left 9px,
+    bottom 9px left 9px,
+    0 0,
+    0 0,
+    0 0;
+  box-shadow:
+    inset 0 0 0 3px #0a0522,
+    inset 0 0 0 4px color-mix(in srgb, var(--c) 45%, transparent),
+    inset 0 0 38px -8px color-mix(in srgb, var(--c) 42%, transparent);
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font-family: var(--font-display);
+  font-size: 0.86rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--gold);
+  text-shadow: 0 0 12px rgba(246, 205, 114, 0.45);
+}
+
+.panel-title::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  background: var(--gold);
+  transform: rotate(45deg);
+  box-shadow: 0 0 8px var(--gold);
+}
+
+.panel-title::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--gold-deep), transparent);
+}
+
+.empty {
+  color: var(--dim);
+  font-size: 0.85rem;
+  font-style: italic;
+  padding: 6px 2px;
+}
+
+/* ---------- Buttons ---------- */
+
+.btn {
+  --cut: 12px;
+  --frame: linear-gradient(
+    160deg,
+    var(--gold),
+    color-mix(in srgb, var(--c) 60%, #000) 55%,
+    var(--c)
+  );
+  --fill: linear-gradient(180deg, #2b1768, #150b3a);
+  --glow: color-mix(in srgb, var(--c) 45%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  height: 42px;
+  padding: 0 24px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--glow) 30%, transparent)) drop-shadow(0 4px 6px rgba(0, 0, 0, 0.5))
+    brightness(1);
+  transition: transform 0.12s ease, filter 0.2s ease, color 0.2s ease;
+}
+
+/* Fill + hover sheen: the highlight band sits in a 250%-wide layer that slides across on hover. */
+.btn::after {
+  background-image: var(--sheen), var(--fill);
+  background-repeat: no-repeat;
+  background-size: 250% 100%, 100% 100%;
+  background-position: 130% 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -10px 16px -10px rgba(0, 0, 0, 0.5);
+  transition: background-position 0.75s ease;
+}
+
+.btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  filter: drop-shadow(0 0 14px var(--glow)) drop-shadow(0 9px 10px rgba(0, 0, 0, 0.5)) brightness(1.12);
+}
+
+.btn:hover:not(:disabled)::after {
+  background-position: -30% 0;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.96);
+  filter: drop-shadow(0 0 6px var(--glow)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.6)) brightness(0.94);
+  transition-duration: 0.05s;
+}
+
+.btn:focus-visible,
+.row:focus-visible,
+button.slot:focus-visible {
+  outline: 2px solid var(--ice);
+  outline-offset: 3px;
+}
+
+.btn:disabled {
+  cursor: not-allowed;
+  color: var(--dim);
+  animation: none;
+  filter: grayscale(1) brightness(0.55) drop-shadow(0 3px 4px rgba(0, 0, 0, 0.5));
+}
+
+/* Roll: the CTA. Gold hex lozenge with a slow breathing glow. */
+.btn-primary {
+  --cut: 20px;
+  --frame: linear-gradient(180deg, #fff3c4, #c98a2b 55%, #7a4710);
+  --fill: linear-gradient(180deg, #ffe596 0%, #f8bb48 48%, #dc8c20 52%, #b86a12 100%);
+  --glow: rgba(255, 190, 80, 0.7);
+  height: 56px;
+  padding: 0 40px;
+  color: #2b1204;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  text-transform: none;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.5);
+  animation: cta-breathe 2.8s ease-in-out infinite;
+}
+
+.btn-primary:hover:not(:disabled),
+.btn-primary:active:not(:disabled) {
+  animation: none;
+}
+
+@keyframes cta-breathe {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 6px rgba(255, 190, 80, 0.35)) drop-shadow(0 4px 6px rgba(0, 0, 0, 0.5)) brightness(1);
+  }
+  50% {
+    filter: drop-shadow(0 0 20px rgba(255, 190, 80, 0.75)) drop-shadow(0 4px 6px rgba(0, 0, 0, 0.5)) brightness(1.06);
+  }
+}
+
+.btn-primary .kbd {
+  border-color: rgba(43, 18, 4, 0.55);
+  color: #2b1204;
+  opacity: 0.7;
+}
+
+/* Index / Inventory */
+.btn-secondary[aria-expanded='true'] {
+  --frame: linear-gradient(160deg, #fff3c4, var(--gold-deep));
+  --fill: linear-gradient(180deg, #5d3fb3, #2f1b70);
+  --glow: rgba(246, 205, 114, 0.55);
+}
+
+/* Close / Reset: ghost buttons */
+.btn-ghost {
+  --frame: linear-gradient(160deg, color-mix(in srgb, var(--c) 70%, #fff), rgba(185, 162, 255, 0.14));
+  --fill: linear-gradient(180deg, #1d1050, #0f0829);
+  --bw: 1.5px;
+  color: var(--muted);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  color: #fff;
+}
+
+.btn-icon {
+  --cut: 10px;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  font-size: 1.4rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.btn-icon:hover:not(:disabled) {
+  --glow: rgba(255, 95, 168, 0.65);
+  --fill: linear-gradient(180deg, #5a1a52, #2a0a32);
+}
+
+.btn-compact {
+  --cut: 11px;
+  height: 38px;
+  padding: 0 20px;
+  font-size: 0.72rem;
+}
+
+.btn-compact .icon {
+  font-size: 1rem;
+  letter-spacing: 0;
+}
+
+.kbd {
+  padding: 2px 5px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 1;
+  opacity: 0.55;
+}
+
+.badge {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  background: linear-gradient(180deg, #fff0b8, var(--gold));
+  color: #2b1204;
+  clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Recent rolls (top left) ---------- */
+
+.recent {
+  top: var(--gutter);
+  left: var(--gutter);
+  width: 240px;
+  max-height: calc(100% - 300px);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 14px 20px 20px;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0 4px 0 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--gold-deep) transparent;
+}
+
+.row {
+  --tier: var(--muted);
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 2px 12px 2px 12px;
+  background-color: rgba(255, 255, 255, 0.03);
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--tier) 30%, transparent), transparent 85%);
+  background-repeat: no-repeat;
+  background-size: 0% 100%;
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--tier) 55%, transparent);
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: 0.88rem;
+  cursor: pointer;
+  transition: background-size 0.3s ease, box-shadow 0.2s ease, transform 0.1s ease;
+}
+
+.row:hover {
+  background-size: 100% 100%;
+  box-shadow: inset 3px 0 0 var(--tier);
+}
+
+.row:active {
+  transform: scale(0.97);
+}
+
+.row.is-selected {
+  background-size: 100% 100%;
+  box-shadow: inset 3px 0 0 var(--tier), inset 0 0 0 1px color-mix(in srgb, var(--tier) 55%, transparent);
+}
+
+.row-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--tier);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--tier) 45%, transparent);
+}
+
+.row-name::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  background: var(--tier);
+  transform: rotate(45deg);
+  box-shadow: 0 0 9px var(--tier);
+}
+
+.row-meta {
+  color: var(--muted);
+  font-size: 0.74rem;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Inspect card (top right) ---------- */
+
+.inspect {
+  --cut: 24px;
+  z-index: var(--z-inspect);
+  top: var(--gutter);
+  right: var(--gutter);
+  width: 292px;
+  padding: 20px 24px 20px 22px;
+  animation: drop-in 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+
+@keyframes drop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.inspect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.tier-pill {
+  padding: 4px 18px;
+  background: color-mix(in srgb, var(--c) 22%, #0d0728);
+  box-shadow: inset 0 0 0 1px var(--c);
+  clip-path: polygon(9px 0, 100% 0, calc(100% - 9px) 100%, 0 100%);
+  color: var(--c);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+.inspect-name {
+  font-family: var(--font-display);
+  font-size: 1.6rem;
+  font-weight: 900;
+  line-height: 1.12;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+  color: var(--c);
+  text-shadow: 0 0 22px color-mix(in srgb, var(--c) 65%, transparent), 0 2px 0 rgba(0, 0, 0, 0.55);
+}
+
+.inspect-number {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.76rem;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 18px 0 0;
+  padding-top: 16px;
+}
+
+.stats::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--c), transparent);
+}
+
+.stat {
+  padding: 8px 8px 8px 10px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--c) 18%, transparent), transparent 85%);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--c) 75%, transparent);
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%);
+}
+
+.stat dt {
+  color: var(--muted);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.stat dd {
+  margin: 3px 0 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Current panel (bottom center) ---------- */
+
+.current {
+  --cut: 22px;
+  --bw: 3px;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 2 * var(--gutter));
+  padding: 22px 38px 24px;
+  text-align: center;
+}
+
+/* Idle frame shimmer: the one always-on motion in the HUD. */
+.current::before {
+  background-size: 220% 220%;
+  animation: frame-drift 9s ease-in-out infinite alternate;
+}
+
+@keyframes frame-drift {
+  from {
+    background-position: 0% 0%;
+  }
+  to {
+    background-position: 100% 100%;
+  }
+}
+
+/* Uses the `scale` property so it never fights the panel's translateX(-50%). */
+.current.flash {
+  animation: flash 0.6s ease-out;
+}
+
+.current.flash::before {
+  animation: frame-flash 0.8s ease-out, frame-drift 9s ease-in-out infinite alternate;
+}
+
+@keyframes flash {
+  0% {
+    scale: 1.06;
+    filter: drop-shadow(0 0 46px var(--tier, var(--gold))) drop-shadow(0 16px 20px rgba(0, 0, 0, 0.6));
+  }
+  100% {
+    scale: 1;
+  }
+}
+
+@keyframes frame-flash {
+  0% {
+    filter: brightness(2.6) saturate(1.6);
+  }
+  100% {
+    filter: none;
+  }
+}
+
+.current-tier {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--tier, var(--violet-soft));
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+  text-shadow: 0 0 14px color-mix(in srgb, var(--tier, var(--violet)) 60%, transparent);
+}
+
+.current-tier::before,
+.current-tier::after {
+  content: '';
+  width: 52px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--tier, var(--violet-soft)));
+  box-shadow: 0 0 8px var(--tier, var(--violet));
+}
+
+.current-tier::after {
+  transform: scaleX(-1);
+}
+
+.current-name {
+  margin-top: 6px;
+  min-width: 300px;
+  font-family: var(--font-display);
+  font-size: clamp(1.7rem, 3vw, 2.5rem);
+  font-weight: 900;
+  line-height: 1.1;
+  letter-spacing: 0.05em;
+  color: var(--tier, #ece3ff);
+  text-shadow: 0 0 26px color-mix(in srgb, var(--tier, var(--violet)) 70%, transparent), 0 3px 0 rgba(0, 0, 0, 0.55);
+}
+
+.current-odds {
+  display: inline-block;
+  margin: 8px 0 18px;
+  padding: 5px 28px;
+  background-image:
+    linear-gradient(90deg, transparent, color-mix(in srgb, var(--tier, var(--violet)) 80%, transparent), transparent),
+    linear-gradient(90deg, transparent, color-mix(in srgb, var(--tier, var(--violet)) 80%, transparent), transparent),
+    linear-gradient(90deg, transparent, color-mix(in srgb, var(--tier, var(--violet)) 22%, transparent), transparent);
+  background-repeat: no-repeat;
+  background-size: 100% 1px, 100% 1px, 100% 100%;
+  background-position: top, bottom, 0 0;
+  color: #fff;
+  font-size: 0.86rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+}
+
+.current-odds.is-idle {
+  visibility: hidden;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+}
+
+/* Roll burst: ring + rays that fire on each new roll (class `flash` is toggled by ui.ts). */
+.burst,
+.rays {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 240px;
+  height: 240px;
+  margin: -120px 0 0 -120px;
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.burst {
+  border: 2px solid var(--tier, var(--gold));
+  box-shadow: 0 0 36px var(--tier, var(--gold)), inset 0 0 36px var(--tier, var(--gold));
+}
+
+.rays {
+  background: repeating-conic-gradient(from 0deg, var(--tier, var(--gold)) 0 2deg, transparent 2deg 15deg);
+  -webkit-mask: radial-gradient(circle, transparent 36%, #000 40%, #000 62%, transparent 68%);
+  mask: radial-gradient(circle, transparent 36%, #000 40%, #000 62%, transparent 68%);
+}
+
+.current.flash .burst {
+  animation: burst-ring 0.75s ease-out;
+}
+
+.current.flash .rays {
+  animation: burst-rays 0.9s ease-out;
+}
+
+@keyframes burst-ring {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.6);
+  }
+}
+
+@keyframes burst-rays {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.5) rotate(0deg);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.3) rotate(30deg);
+  }
+}
+
+/* ---------- Camera hint (bottom right) ---------- */
+
+.hint {
+  --cut: 16px;
+  right: var(--gutter);
+  bottom: 24px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px 10px 30px;
+}
+
+.hint-text {
+  max-width: 190px;
+  color: var(--muted);
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+}
+
+/* ---------- Modals (Index, Inventory, Aura preview) ---------- */
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--gutter);
+  background-image:
+    radial-gradient(1.4px 1.4px at 12% 18%, #fff, transparent),
+    radial-gradient(1px 1px at 82% 12%, #cfc0ff, transparent),
+    radial-gradient(1.4px 1.4px at 70% 78%, #fff, transparent),
+    radial-gradient(1px 1px at 24% 84%, #cfc0ff, transparent),
+    radial-gradient(1.2px 1.2px at 92% 52%, #fff, transparent),
+    radial-gradient(1px 1px at 6% 56%, #cfc0ff, transparent),
+    radial-gradient(60% 55% at 50% 45%, rgba(110, 60, 230, 0.3), transparent 72%),
+    linear-gradient(rgba(4, 2, 14, 0.82), rgba(4, 2, 14, 0.88));
+  background-repeat: no-repeat;
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  pointer-events: auto;
+  animation: fade-in 0.2s ease-out;
+}
+
+/* The preview sits above the Index it was opened from, lit by the aura's tier color. */
+.overlay-preview {
+  z-index: var(--z-preview);
+  background-image:
+    radial-gradient(1.4px 1.4px at 18% 22%, #fff, transparent),
+    radial-gradient(1px 1px at 86% 30%, #fff, transparent),
+    radial-gradient(1.2px 1.2px at 76% 82%, #fff, transparent),
+    radial-gradient(1px 1px at 14% 74%, #fff, transparent),
+    radial-gradient(55% 50% at 50% 48%, color-mix(in srgb, var(--tier, var(--violet)) 30%, transparent), transparent 75%),
+    linear-gradient(rgba(4, 2, 14, 0.7), rgba(4, 2, 14, 0.8));
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.dialog {
+  --cut: 30px;
+  --bw: 3px;
+  position: relative;
+  z-index: auto;
+  width: min(820px, 100%);
+  max-height: min(100%, 700px);
+  display: flex;
+  flex-direction: column;
+  padding: 28px 30px 30px;
+  animation: scale-in 0.26s cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+
+@keyframes scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.dialog-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 22px;
+  padding-bottom: 16px;
+}
+
+.dialog-header::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--gold), color-mix(in srgb, var(--c) 70%, transparent) 45%, transparent);
+}
+
+.dialog-ornament {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  background: linear-gradient(135deg, #fff2c0, var(--gold-deep));
+  transform: rotate(45deg);
+  box-shadow: 0 0 12px var(--gold);
+}
+
+.dialog-title {
+  margin: 0;
+  background: linear-gradient(180deg, #fff7d6, var(--gold) 55%, #c78b35);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 10px rgba(246, 205, 114, 0.35));
+  font-family: var(--font-display);
+  font-size: 1.65rem;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+}
+
+.dialog-subtitle {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  font-variant-numeric: tabular-nums;
+}
+
+.dialog-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--gold-deep) transparent;
+}
+
+.dialog-note {
+  margin: 0 0 18px;
+  max-width: 62ch;
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.empty-state {
+  margin: 0;
+  padding: 36px 14px;
+  border: 1px dashed var(--line-strong);
+  color: var(--muted);
+  text-align: center;
+  font-size: 0.95rem;
+}
+
+.slot-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 14px;
+}
+
+.slot-grid > li {
+  display: flex;
+}
+
+/* ---------- Aura slots ---------- */
+
+.slot {
+  --c: var(--tier, #5b4d8f);
+  --cut: 16px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 14px 16px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  font-family: var(--font-ui);
+  filter: drop-shadow(0 0 0 transparent) drop-shadow(0 6px 8px rgba(0, 0, 0, 0.45));
+  transition: transform 0.15s ease, filter 0.25s ease;
+}
+
+.slot::before {
+  background: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--c) 75%, #fff),
+    color-mix(in srgb, var(--c) 35%, #120a30) 60%,
+    var(--c)
+  );
+}
+
+.slot::after {
+  background-image:
+    var(--sheen),
+    radial-gradient(120% 90% at 100% 0%, color-mix(in srgb, var(--c) 28%, transparent), transparent 65%),
+    linear-gradient(180deg, #1a0e44, #0d0728);
+  background-repeat: no-repeat;
+  background-size: 250% 100%, 100% 100%, 100% 100%;
+  background-position: 130% 0;
+  box-shadow: inset 0 0 0 3px #0d0728, inset 0 0 0 4px color-mix(in srgb, var(--c) 30%, transparent);
+  transition: background-position 0.75s ease;
+}
+
+button.slot {
+  cursor: pointer;
+}
+
+button.slot:hover {
+  transform: translateY(-3px);
+  filter: drop-shadow(0 0 14px color-mix(in srgb, var(--c) 60%, transparent)) drop-shadow(0 10px 10px rgba(0, 0, 0, 0.5));
+}
+
+button.slot:hover::after {
+  background-position: -30% 0;
+}
+
+button.slot:active {
+  transform: translateY(0) scale(0.97);
+}
+
+button.slot.is-selected {
+  filter: drop-shadow(0 0 16px color-mix(in srgb, var(--c) 70%, transparent)) drop-shadow(0 6px 8px rgba(0, 0, 0, 0.45));
+}
+
+button.slot.is-selected::before {
+  filter: brightness(1.35);
+}
+
+.slot-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slot-number {
+  color: color-mix(in srgb, var(--c) 70%, #fff);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+}
+
+.slot-count {
+  padding: 1px 10px;
+  background: color-mix(in srgb, var(--c) 24%, transparent);
+  clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
+  color: color-mix(in srgb, var(--c) 60%, #fff);
+  font-size: 0.76rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.slot-name {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+  color: color-mix(in srgb, var(--c) 78%, #fff);
+  font-family: var(--font-display);
+  font-size: 1.02rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.04em;
+  text-shadow: 0 0 14px color-mix(in srgb, var(--c) 55%, transparent);
+}
+
+.slot-tier {
+  color: var(--c);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+.slot-odds {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed color-mix(in srgb, var(--c) 45%, transparent);
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.slot-odds span:first-child {
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* Locked: hatched frame, no tier color anywhere (spoiler-free). */
+.slot.locked {
+  --c: #4a3f7a;
+  filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.4));
+}
+
+.slot.locked::before {
+  background: repeating-linear-gradient(135deg, #3d3270 0 5px, #1a1240 5px 10px);
+}
+
+.slot.locked::after {
+  background-image: linear-gradient(180deg, #120a30, #0a0620);
+  background-size: 100% 100%;
+  background-position: 0 0;
+  box-shadow: inset 0 0 0 3px #0a0620;
+}
+
+.slot.locked .slot-number,
+.slot.locked .slot-name,
+.slot.locked .slot-tier {
+  color: var(--dim);
+  text-shadow: none;
+}
+
+.slot-lock {
+  position: relative;
+  width: 12px;
+  height: 9px;
+  margin-top: 5px;
+  border-radius: 2px;
+  background: #5b4d8f;
+}
+
+.slot-lock::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: -5px;
+  height: 6px;
+  border: 2px solid #5b4d8f;
+  border-bottom: 0;
+  border-radius: 5px 5px 0 0;
+}
+
+/* ---------- Aura preview pop-up ---------- */
+
+.preview .dialog {
+  --cut: 26px;
+  width: min(440px, 100%);
+}
+
+.preview .dialog-title {
+  background: none;
+  color: var(--tier, var(--text));
+  filter: drop-shadow(0 0 14px var(--tier, var(--violet)));
+  font-size: 1.45rem;
+  overflow-wrap: anywhere;
+}
+
+.preview-meta {
+  display: flex;
+  margin-bottom: 14px;
+}
+
+.preview-stage {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  height: clamp(170px, 38vh, 270px);
+  overflow: hidden;
+  clip-path: polygon(
+    16px 0,
+    calc(100% - 16px) 0,
+    100% 16px,
+    100% calc(100% - 16px),
+    calc(100% - 16px) 100%,
+    16px 100%,
+    0 calc(100% - 16px),
+    0 16px
+  );
+  background:
+    radial-gradient(circle at 50% 55%, color-mix(in srgb, var(--tier, var(--violet)) 30%, transparent), transparent 70%),
+    #07041a;
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--tier, var(--violet)) 55%, transparent),
+    inset 0 0 44px -6px color-mix(in srgb, var(--tier, var(--violet)) 60%, transparent);
+}
+
+/* Slow rotating rays behind the live preview canvas. */
+.preview-stage::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  left: 50%;
+  top: 55%;
+  width: 150%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  background: repeating-conic-gradient(
+    from 0deg,
+    color-mix(in srgb, var(--tier, var(--violet)) 24%, transparent) 0 6deg,
+    transparent 6deg 24deg
+  );
+  -webkit-mask: radial-gradient(circle, #000 0, transparent 60%);
+  mask: radial-gradient(circle, #000 0, transparent 60%);
+  animation: spin 40s linear infinite;
+}
+
+/* Corner brackets over the stage. */
+.preview-stage::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  inset: 10px;
+  pointer-events: none;
+  background-image:
+    linear-gradient(var(--tier, var(--violet-soft)), var(--tier, var(--violet-soft))),
+    linear-gradient(var(--tier, var(--violet-soft)), var(--tier, var(--violet-soft))),
+    linear-gradient(var(--tier, var(--violet-soft)), var(--tier, var(--violet-soft))),
+    linear-gradient(var(--tier, var(--violet-soft)), var(--tier, var(--violet-soft)));
+  background-repeat: no-repeat;
+  background-size: 18px 2px, 2px 18px, 18px 2px, 2px 18px;
+  background-position: top 0 right 0, top 0 right 0, bottom 0 left 0, bottom 0 left 0;
+}
+
+@keyframes spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* ---------- Aura name styles ---------- */
+
+/*
+ * Discovered rare / epic / legendary auras get a custom name treatment. `ui.ts` marks the name host
+ * (.current-name, .row-name, .inspect-name, .slot-name, or the Preview's .dialog-title) with `data-name-style` and fills it with:
+ *
+ *   <host data-name-style="eclipse">
+ *     <span class="name-flair name-flair-start" aria-hidden="true"></span>
+ *     <span class="name-text">Eclipse</span>
+ *     <span class="name-flair name-flair-end" aria-hidden="true"></span>
+ *   </host>
+ *
+ * Common and uncommon names stay bare text and match nothing here. Locked Index slots never receive this markup (or any
+ * style key), so nothing in this section can reveal a name, tier, color or motif for an undiscovered aura.
+ *
+ * How it is built:
+ *  - Each style (`[data-name-style='x']`) only sets --n-* variables on the host (type, gradient, glow, animation, flair shape).
+ *    The shared rules consume them, and the compact contexts (rows, slots, inspect, preview title) override the variables,
+ *    so a style never needs per-context rules of its own.
+ *  - Gradient text uses `background-clip: text`, so glow is `filter: drop-shadow()` and `text-shadow` is turned off
+ *    (a text-shadow would paint over the gradient). The filter is on .name-text, never on a framed element.
+ *  - Frame engine rules still hold: nothing here touches .panel / .btn / .slot, their ::before / ::after, clip-path or
+ *    backdrop-filter. The only pseudo-elements used belong to .name-text and the .name-flair spans, which are not framed.
+ *  - Escalation by tier: rare = static gradient + glow + small flair; epic = + a slow sheen (or flow) and a larger flair;
+ *    legendary = + a flowing gradient, a pulsing glow, an underline rule and the largest flair. Rows and slots never animate on
+ *    their own (their lists are rebuilt often); they get a sheen on hover instead.
+ *  - Fonts stay on the two type tokens (--font-display, --font-ui). Styles differ by face, weight, case, tracking and skew.
+ *  - Motion is covered by the prefers-reduced-motion rule at the end of the file (it also matches these pseudo-elements);
+ *    the static look is complete without it. Forced-colors mode falls back to plain system-colored text.
+ */
+
+[data-name-style] {
+  --nc: var(--tier, var(--violet-soft));
+  --n-ls: 0.04em;
+  --n-glow: color-mix(in srgb, var(--nc) 62%, transparent);
+  display: flex;
+  align-items: center;
+  /* Same height as a plain one-line name, so switching between styled and plain names never shifts the layout. */
+  min-height: 1lh;
+}
+
+.current-name[data-name-style] {
+  justify-content: center;
+}
+
+.name-text {
+  --ls: var(--n-ls);
+  position: relative;
+  min-width: 0;
+  /* Room for tall swashes and for the skew: the clipped gradient only paints inside this box. Margins cancel it out. */
+  padding: 0.1em 0.06em;
+  margin: -0.1em calc(var(--ls) * -1 - 0.06em) -0.1em -0.06em;
+  overflow-wrap: anywhere;
+  font-family: var(--n-font, inherit);
+  font-weight: var(--n-weight, inherit);
+  font-size: calc(1em * var(--n-scale, 1));
+  letter-spacing: var(--ls);
+  text-transform: var(--n-case, none);
+  text-shadow: none;
+  color: var(--nc);
+  transform: skewX(var(--n-skew, 0deg));
+  filter: drop-shadow(0 0.06em 0 rgba(0, 0, 0, 0.5)) drop-shadow(0 0 0.4em var(--n-glow));
+  animation: var(--n-anim, none);
+}
+
+/* Layer 1 is a sheen band (parked off to the right), layer 2 is the style's gradient. */
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .name-text {
+    background-image: var(--sheen), var(--n-grad, linear-gradient(var(--nc), var(--nc)));
+    background-repeat: no-repeat;
+    background-size: 250% 100%, var(--n-size, 100% 100%);
+    background-position: 130% 0, 0 0;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+  }
+}
+
+/* Legendary underline rule (only styles that set --n-rule draw one). */
+.name-text::after {
+  content: '';
+  position: absolute;
+  left: 0.06em;
+  right: 0.06em;
+  bottom: 0.02em;
+  height: max(1px, 0.045em);
+  background: var(--n-rule, none);
+  pointer-events: none;
+}
+
+/* Flair: a halo (::before) behind a glyph (::after). The glyph carries the clip-path, so the halo is not clipped. */
+.name-flair {
+  position: relative;
+  flex: none;
+  width: 0.66em;
+  height: 0.66em;
+  pointer-events: none;
+}
+
+.name-flair-start {
+  margin-right: 0.5em;
+}
+
+.name-flair-end {
+  margin-left: 0.5em;
+}
+
+.name-flair::before {
+  content: '';
+  position: absolute;
+  inset: -0.5em;
+  border-radius: 50%;
+  background: radial-gradient(circle closest-side, var(--n-glow), transparent);
+  opacity: 0.4;
+}
+
+.name-flair::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--n-flair, var(--nc));
+  clip-path: var(--n-shape, polygon(50% 0, 100% 50%, 50% 100%, 0 50%));
+}
+
+/* ----- Rare: static gradient, glow, small flair ----- */
+
+/* Tide: flowing display caps, pale foam over deep water; a water drop. */
+[data-name-style='tide'] {
+  --n-font: var(--font-display);
+  --n-weight: 700;
+  --n-ls: 0.07em;
+  --n-grad: linear-gradient(180deg, #e3f6ff 0%, var(--nc) 46%, #3b82f0 100%);
+  --n-flair: linear-gradient(180deg, #e3f6ff, var(--nc) 55%, #3b82f0);
+  --n-shape: polygon(50% 0, 80% 40%, 90% 65%, 75% 90%, 50% 100%, 25% 90%, 10% 65%, 20% 40%);
+}
+
+/* Frost: crisp wide-set capitals in the UI face, white to ice blue; a tall ice shard. */
+[data-name-style='frost'] {
+  --n-font: var(--font-ui);
+  --n-weight: 700;
+  --n-ls: 0.2em;
+  --n-case: uppercase;
+  --n-scale: 0.88;
+  --n-grad: linear-gradient(180deg, #ffffff 0%, #cfeeff 42%, var(--nc) 100%);
+  --n-glow: color-mix(in srgb, #bfe8ff 55%, transparent);
+  --n-flair: linear-gradient(180deg, #ffffff, #8fd0ff);
+}
+
+[data-name-style='frost'] .name-flair {
+  width: 0.34em;
+  height: 0.8em;
+}
+
+/* Storm: leaning UI-face capitals, white-hot to electric violet; a lightning bolt. */
+[data-name-style='storm'] {
+  --n-font: var(--font-ui);
+  --n-weight: 700;
+  --n-ls: 0.14em;
+  --n-case: uppercase;
+  --n-scale: 0.9;
+  --n-skew: -9deg;
+  --n-grad: linear-gradient(100deg, #9cc9ff 0%, #ffffff 30%, var(--nc) 52%, #8a7bff 100%);
+  --n-glow: color-mix(in srgb, #7fb6ff 62%, transparent);
+  --n-flair: linear-gradient(180deg, #ffffff, #9cc9ff 55%, #8a7bff);
+  --n-shape: polygon(58% 0, 12% 56%, 44% 56%, 32% 100%, 90% 38%, 56% 38%);
+}
+
+/* ----- Epic: slow sheen (or flow), larger flair ----- */
+
+/* Aurora: a wide mint / violet / pink curtain that drifts slowly; three light curtains as flair. */
+[data-name-style='aurora'] {
+  --n-font: var(--font-display);
+  --n-weight: 900;
+  --n-ls: 0.08em;
+  --n-grad: linear-gradient(95deg, #7ff0d0 0%, var(--nc) 36%, #ff8fe0 68%, #7ff0d0 100%);
+  --n-size: 220% 100%;
+  --n-anim: name-flow 10s ease-in-out infinite alternate;
+}
+
+[data-name-style='aurora'] .name-flair {
+  width: 0.7em;
+  height: 0.8em;
+}
+
+[data-name-style='aurora'] .name-flair::after {
+  clip-path: none;
+  background:
+    linear-gradient(0deg, #7ff0d0, transparent) 0 100% / 28% 100% no-repeat,
+    linear-gradient(0deg, var(--nc), transparent) 50% 100% / 28% 76% no-repeat,
+    linear-gradient(0deg, #ff8fe0, transparent) 100% 100% / 28% 92% no-repeat;
+}
+
+/* Amethyst: heavy display caps cut into hard-edged facets, pale to deep violet; a hexagonal gem. */
+[data-name-style='amethyst'] {
+  --n-font: var(--font-display);
+  --n-weight: 900;
+  --n-ls: 0.06em;
+  --n-grad: linear-gradient(165deg, #f7f0ff 0 26%, var(--nc) 26% 54%, #8f56f2 54% 80%, #7a45e6 80%);
+  --n-flair: linear-gradient(135deg, #f7f0ff 0 34%, var(--nc) 34% 68%, #7a45e6 68%);
+  --n-shape: polygon(25% 4%, 75% 4%, 100% 50%, 75% 96%, 25% 96%, 0 50%);
+  --n-anim: name-sheen 7s ease-in-out infinite;
+}
+
+[data-name-style='amethyst'] .name-flair {
+  width: 0.72em;
+  height: 0.72em;
+}
+
+/* Nebula: wide-tracked display text, magenta through violet to indigo; a four-point star. */
+[data-name-style='nebula'] {
+  --n-font: var(--font-display);
+  --n-weight: 700;
+  --n-ls: 0.12em;
+  --n-grad: linear-gradient(90deg, #ff7fd6 0%, var(--nc) 30%, #4f5bff 62%, #c97bff 100%);
+  --n-glow: color-mix(in srgb, #b26bff 66%, transparent);
+  --n-flair: radial-gradient(circle closest-side, #ffffff 0 16%, #ffb0ee 30%, var(--nc) 100%);
+  --n-shape: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%);
+  --n-anim: name-sheen 7s ease-in-out infinite;
+}
+
+[data-name-style='nebula'] .name-flair {
+  width: 0.78em;
+  height: 0.78em;
+}
+
+/* ----- Legendary: flowing gradient, pulsing glow, underline rule, largest flair ----- */
+
+/* Eclipse: tall gold capitals, wide-set, with a dark sun and corona on either side. */
+[data-name-style='eclipse'] {
+  --n-font: var(--font-display);
+  --n-weight: 900;
+  --n-ls: 0.14em;
+  --n-case: uppercase;
+  --n-scale: 0.94;
+  --n-grad: linear-gradient(100deg, var(--nc) 0%, #fff1bd 18%, var(--nc) 36%, #d08a1c 58%, #fff1bd 78%, var(--nc) 100%);
+  --n-size: 240% 100%;
+  --n-glow: color-mix(in srgb, var(--nc) 70%, transparent);
+  --n-rule: linear-gradient(90deg, transparent, var(--nc) 25%, #fff1bd 50%, var(--nc) 75%, transparent);
+  --n-anim: name-flow 9s ease-in-out infinite alternate, name-glow 4s ease-in-out infinite;
+}
+
+[data-name-style='eclipse'] .name-flair {
+  width: 0.78em;
+  height: 0.78em;
+}
+
+[data-name-style='eclipse'] .name-flair::after {
+  clip-path: none;
+  border-radius: 50%;
+  background: radial-gradient(circle closest-side, #05030f 0 46%, #fff1bd 52%, var(--nc) 66%, transparent 100%);
+}
+
+/* Phoenix: flame-graded display text, ember red at the foot to pale gold at the tip; a flame crest. */
+[data-name-style='phoenix'] {
+  --n-font: var(--font-display);
+  --n-weight: 900;
+  --n-ls: 0.1em;
+  --n-grad: linear-gradient(0deg, #ff4a2a 0%, #ff8a2b 28%, var(--nc) 54%, #fff0b0 100%);
+  --n-glow: color-mix(in srgb, #ff6a2b 68%, transparent);
+  --n-rule: linear-gradient(90deg, transparent, #ff6a2b 30%, #ffd36a 50%, #ff6a2b 70%, transparent);
+  --n-flair: linear-gradient(0deg, #ff4a2a, #ffb938 55%, #fff0b0);
+  --n-shape: polygon(50% 0, 100% 60%, 78% 100%, 50% 72%, 22% 100%, 0 60%);
+  --n-anim: name-sheen 5s ease-in-out infinite, name-glow 2.6s ease-in-out infinite;
+}
+
+[data-name-style='phoenix'] .name-flair {
+  width: 0.8em;
+  height: 0.8em;
+}
+
+/* Genesis: the showpiece. Wide display capitals in white-gold with a faint prismatic drift; a slowly turning eight-ray compass. */
+[data-name-style='genesis'] {
+  --n-font: var(--font-display);
+  --n-weight: 900;
+  --n-ls: 0.16em;
+  --n-case: uppercase;
+  --n-scale: 0.94;
+  --n-grad: linear-gradient(
+    100deg,
+    #fff6d6 0%,
+    var(--nc) 14%,
+    #ffffff 28%,
+    #bfe8ff 42%,
+    #ffd2ee 56%,
+    #ffffff 70%,
+    var(--nc) 86%,
+    #fff6d6 100%
+  );
+  --n-size: 300% 100%;
+  --n-glow: color-mix(in srgb, #ffe8a8 72%, transparent);
+  --n-rule: linear-gradient(90deg, transparent, #ffd36a 20%, #ffffff 50%, #ffd36a 80%, transparent);
+  --n-anim: name-flow 7s ease-in-out infinite alternate, name-glow 3s ease-in-out infinite;
+}
+
+[data-name-style='genesis'] .name-flair {
+  width: 0.92em;
+  height: 0.92em;
+}
+
+[data-name-style='genesis'] .name-flair::after {
+  clip-path: none;
+  background:
+    radial-gradient(circle closest-side, #ffffff 0 22%, transparent 26%),
+    repeating-conic-gradient(from 0deg, #fff6d6 0 7deg, transparent 7deg 45deg);
+  -webkit-mask: radial-gradient(circle closest-side, #000 0 40%, transparent 100%);
+  mask: radial-gradient(circle closest-side, #000 0 40%, transparent 100%);
+  animation: spin 18s linear infinite;
+}
+
+/* ----- Contexts (override variables, never the styles themselves) ----- */
+
+/* Recent rows: dense list. Keep the row's own type metrics; only the color treatment (gradient + glow) carries over. */
+.row-name .name-text {
+  --ls: 0.03em;
+  font-family: var(--font-ui);
+  font-weight: 700;
+  font-size: 1em;
+  text-transform: none;
+  transform: none;
+  animation: none;
+  filter: drop-shadow(0 0 0.5em var(--n-glow));
+  transition: background-position 0.75s ease;
+}
+
+.row-name .name-flair,
+.row-name .name-text::after {
+  display: none;
+}
+
+/* Index / Inventory slots: tracking capped to fit the card, no flair before the name, no self-running motion. */
+.slot-name .name-text {
+  --ls: min(var(--n-ls), 0.06em);
+  animation: none;
+  filter: drop-shadow(0 0 0.45em var(--n-glow));
+  transition: background-position 0.75s ease;
+}
+
+.slot-name .name-flair-start,
+.slot-name .name-text::after {
+  display: none;
+}
+
+/* Hover sheen for rows and slots (the same sweep the buttons use). */
+.row:hover .name-text,
+button.slot:hover .name-text {
+  background-position: -30% 0, 0 0;
+}
+
+.inspect-name .name-text {
+  --ls: min(var(--n-ls), 0.1em);
+}
+
+/* Preview title: the dialog-title glow moves onto the name itself. */
+.preview .dialog-title[data-name-style] {
+  filter: none;
+}
+
+.preview .dialog-title .name-text {
+  --ls: min(var(--n-ls), 0.08em);
+}
+
+/* Current panel: each new roll reveals the name once (the `flash` class is re-applied by ui.ts per roll). */
+.current.flash .current-name[data-name-style] {
+  animation: name-reveal 0.65s 0.06s cubic-bezier(0.2, 0.9, 0.3, 1.15) both;
+}
+
+@keyframes name-reveal {
+  from {
+    opacity: 0;
+    scale: 0.88;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+/* A sheen band crossing the name now and then. */
+@keyframes name-sheen {
+  0%,
+  60% {
+    background-position: 130% 0, 0 0;
+  }
+  100% {
+    background-position: -30% 0, 0 0;
+  }
+}
+
+/* The gradient drifts across the name (and the sheen band with it). Alternates, so the gradient need not tile. */
+@keyframes name-flow {
+  from {
+    background-position: 130% 0, 0% 0;
+  }
+  to {
+    background-position: -30% 0, 100% 0;
+  }
+}
+
+@keyframes name-glow {
+  0%,
+  100% {
+    filter: drop-shadow(0 0.06em 0 rgba(0, 0, 0, 0.5)) drop-shadow(0 0 0.28em var(--n-glow));
+  }
+  50% {
+    filter: drop-shadow(0 0.06em 0 rgba(0, 0, 0, 0.5)) drop-shadow(0 0 0.62em var(--n-glow));
+  }
+}
+
+/* Tight spots: drop the flair rather than squeeze the name. */
+@media (max-width: 700px) {
+  .preview .dialog-title .name-flair {
+    display: none;
+  }
+}
+
+@media (max-height: 520px) {
+  .inspect-name .name-flair {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .name-text {
+    background: none;
+    color: CanvasText;
+    -webkit-text-fill-color: currentcolor;
+    filter: none;
+  }
+
+  .name-text::after,
+  .name-flair {
+    display: none;
+  }
+}
+
+/* ---------- Responsive ---------- */
+
+/* Hint text would crowd the roll panel: keep just the reset button. */
+@media (max-width: 1200px) {
+  .hint {
+    padding: 10px 20px;
+  }
+
+  .hint-text {
+    display: none;
+  }
+}
+
+@media (max-width: 1000px) {
+  .hint .label {
+    display: none;
+  }
+
+  .hint .btn-compact {
+    width: 44px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 700px) {
+  :root {
+    --gutter: 12px;
+  }
+
+  /* Recent rolls: a horizontal strip across the top. */
+  .recent {
+    --cut: 12px;
+    top: var(--gutter);
+    left: var(--gutter);
+    right: var(--gutter);
+    width: auto;
+    max-height: none;
+    padding: 10px 14px 10px 20px;
+  }
+
+  .recent .panel-title {
+    display: none;
+  }
+
+  .recent .list {
+    flex-direction: row;
+    gap: 6px;
+    padding: 0 0 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .recent .list > li {
+    flex: none;
+  }
+
+  .recent .row {
+    padding: 6px 12px;
+  }
+
+  .recent .row-meta {
+    display: none;
+  }
+
+  .recent .empty {
+    padding: 6px 2px;
+  }
+
+  /* Camera reset sits under the strip, on the right. */
+  .hint {
+    top: 76px;
+    bottom: auto;
+  }
+
+  /* Inspect rises above the roll panel instead of competing with the strip. */
+  .inspect {
+    --cut: 20px;
+    top: auto;
+    right: var(--gutter);
+    left: var(--gutter);
+    bottom: 252px;
+    width: auto;
+  }
+
+  .current {
+    --cut: 18px;
+    left: var(--gutter);
+    right: var(--gutter);
+    bottom: var(--gutter);
+    transform: none;
+    width: auto;
+    max-width: none;
+    padding: 18px 16px 18px;
+  }
+
+  .current-name {
+    min-width: 0;
+    font-size: 1.5rem;
+  }
+
+  .current-tier::before,
+  .current-tier::after {
+    width: 32px;
+  }
+
+  /* Roll takes the full width; Index and Inventory share the row below. */
+  .actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .actions .btn-primary {
+    grid-column: 1 / -1;
+    height: 52px;
+    padding: 0 24px;
+  }
+
+  .actions .btn-secondary {
+    padding: 0 12px;
+    letter-spacing: 0.1em;
+  }
+
+  .kbd {
+    display: none;
+  }
+
+  .dialog {
+    --cut: 22px;
+    padding: 22px 18px 22px;
+  }
+
+  .dialog-title {
+    font-size: 1.35rem;
+  }
+
+  .slot-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 12px;
+  }
+}
+
+/* Short landscape screens: drop the secondary HUD so the stage stays clear. */
+@media (max-height: 520px) {
+  .recent,
+  .hint {
+    display: none;
+  }
+
+  .inspect {
+    bottom: auto;
+    top: var(--gutter);
+    left: auto;
+    right: var(--gutter);
+    width: 250px;
+  }
+
+  .current {
+    padding-top: 14px;
+    padding-bottom: 16px;
+  }
+
+  .current-name {
+    font-size: 1.4rem;
+  }
+
+  .current-odds {
+    margin-bottom: 10px;
+  }
+
+  .actions .btn-primary {
+    height: 46px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ---- Aura identity (appended) ----
+   ui.ts marks a discovered aura's surfaces with `.aura-themed` and sets --tier (rarity), --aura and --aura-2 (the aura's own
+   colors). Frames, glows and names read --c, so point --c at the aura; keep tier labels and pills on the rarity color.
+   Custom properties only: no pseudo-elements, clip-path, backdrop-filter, animation or transition, so the frame engine and
+   prefers-reduced-motion are untouched. Locked slots and the idle Current panel never get the class and keep their old look. */
+.panel.aura-themed,
+.overlay.aura-themed,
+.row.aura-themed,
+.slot.aura-themed {
+  --c: var(--aura);
+}
+
+.aura-themed .current-tier,
+.aura-themed .tier-pill,
+.aura-themed .slot-tier {
+  --c: var(--tier);
+}
